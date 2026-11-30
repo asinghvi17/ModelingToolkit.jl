@@ -330,9 +330,25 @@ end
 
     @testset "multiDimArray Support" begin
         path_to_FMU = joinpath(FMU_DIR, "SimpleArrayModel.fmu")
-        fmu = loadFMU(path_to_FMU)
-        @named model = MTK.FMIComponent(Val(2); fmu, type = :ME)
-        @test model !== nothing
+        fmu = loadFMU(path_to_FMU; type = :ME)
+        # Both Dict orders differ from the native order of this six-state FMU.
+        @test collect(keys(FMI.getStateValueReferencesAndNames(fmu))) !=
+            fmu.modelDescription.stateValueReferences
+        @test collect(keys(FMI.getDerivateValueReferencesAndNames(fmu))) !=
+            fmu.modelDescription.derivativeValueReferences
+        @mtkcompile model = MTK.FMIComponent(Val(2); fmu, type = :ME)
+        vars = [getproperty(model, Symbol("x[$i,$j]")) for i in 1:3 for j in 1:2]
+        u0 = collect(1.0:6.0)
+        prob = ODEProblem(model, vars .=> u0, (0.0, 1.0))
+        sol = solve(prob, Tsit5(); saveat = 0.0:0.1:1.0, abstol = 1.0e-9, reltol = 1.0e-9)
+        @test SciMLBase.successful_retcode(sol)
+        # Each state satisfies x' = sin(t) - x. Distinct initial values expose permutations.
+        for (var, initial) in zip(vars, u0)
+            expected = (initial + 0.5) .* exp.(-sol.t) .+
+                0.5 .* (sin.(sol.t) .- cos.(sol.t))
+            @test sol[var] ≈ expected atol = 1.0e-7
+        end
+        unloadFMU(fmu)
     end
     function build_looped_sspace(sspace1, sspace2)
         @variables x(t) = 1
