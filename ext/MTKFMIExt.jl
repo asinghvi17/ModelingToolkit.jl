@@ -9,6 +9,8 @@ import ModelingToolkitBase as MTKBase
 import SciMLBase
 import SymbolicUtils
 import FMIImport as FMI
+import ForwardDiff
+import Libdl
 
 # Spelled as `const` rather than `t_nounits as t`, because ExplicitImports reports a
 # renaming import as stale (it tracks the pre-rename name, which never appears in use).
@@ -108,11 +110,13 @@ end
 A component that wraps an FMU loaded via FMI.jl. The FMI version (2 or 3) should be
 provided as a `Val` to the function. Supports Model Exchange and CoSimulation FMUs.
 All inputs, continuous variables and outputs must be `FMI.fmi2Real` or `FMI.fmi3Float64`.
-Does not support events or discrete variables in the FMU. Does not support automatic
-differentiation. Parameters of the FMU will have defaults corresponding to their initial
-values in the FMU specification. All other variables will not have a default. Hierarchical
-names in the FMU of the form `namespace.variable` are transformed into symbolic variables
-with the name `namespace__variable`.
+Does not support events or discrete variables in the FMU. Model Exchange FMUs providing
+directional derivatives support first-order ForwardDiff differentiation with respect to
+continuous states and inputs. Differentiation with respect to parameters or time, nested
+duals, and symbolic Jacobians are not supported. Parameters of the FMU will have defaults
+corresponding to their initial values in the FMU specification. All other variables will
+not have a default. Hierarchical names in the FMU of the form `namespace.variable` are
+transformed into symbolic variables with the name `namespace__variable`.
 
 # Keyword Arguments
 
@@ -842,6 +846,10 @@ callable struct to enable symbolic registration with an inferred return size.
 function (wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper})(
         states, inputs, params, t
     )
+    T = promote_type(eltype(states), eltype(inputs), eltype(params), typeof(t))
+    if T <: ForwardDiff.Dual
+        return fmi_dual(wrapper, states, inputs, params, t, T)
+    end
     instance = get_instance_ME!(wrapper, inputs, params, t)
 
     states_buffer = wrapper.states_buffer
@@ -864,6 +872,79 @@ function (wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper})(
     wrapper.res_buffer[1:length(states_buffer)] .= states_buffer
     wrapper.res_buffer[(length(states_buffer) + 1):end] .= outputs_buffer
     return wrapper.res_buffer
+end
+
+function directional_derivative!(wrapper::FMI2InstanceWrapper, fn, unknowns, knowns, seed, sensitivity)
+    return @statuscheck FMI.fmi2GetDirectionalDerivative!(
+        fn, wrapper.instance.addr, unknowns, Csize_t(length(unknowns)),
+        knowns, Csize_t(length(knowns)), seed, sensitivity
+    )
+end
+
+function directional_derivative!(wrapper::FMI3InstanceWrapper, fn, unknowns, knowns, seed, sensitivity)
+    return @statuscheck FMI.fmi3GetDirectionalDerivative!(
+        fn, wrapper.instance.addr, unknowns, Csize_t(length(unknowns)),
+        knowns, Csize_t(length(knowns)), seed, Csize_t(length(seed)),
+        sensitivity, Csize_t(length(sensitivity))
+    )
+end
+
+fmi_partial(x::Real, i) = 0.0
+fmi_partial(x::ForwardDiff.Dual, i) = ForwardDiff.partials(x)[i]
+fmi_active(x::Real) = false
+fmi_active(x::ForwardDiff.Dual) = any(!iszero, ForwardDiff.partials(x))
+fmi_directional_derivatives(wrapper::FMI2InstanceWrapper) =
+    wrapper.fmu.modelDescription.modelExchange.providesDirectionalDerivative === true
+fmi_directional_derivatives(wrapper::FMI3InstanceWrapper) =
+    wrapper.fmu.modelDescription.modelExchange.providesDirectionalDerivatives === true
+fmi_directional_symbol(::FMI2InstanceWrapper) = :fmi2GetDirectionalDerivative
+fmi_directional_symbol(::FMI3InstanceWrapper) = :fmi3GetDirectionalDerivative
+
+# Evaluate all seed columns at the same FMU operating point. The primal call sets
+# time, states, inputs and parameters before any derivative query; derivative queries
+# do not advance the FMU. Like the primal wrapper, this is not thread safe.
+function fmi_dual(
+        wrapper, states, inputs, params, t, ::Type{ForwardDiff.Dual{Tag, V, N}}
+    ) where {Tag, V, N}
+    V <: AbstractFloat || throw(ArgumentError("FMIComponent supports only first-order ForwardDiff duals."))
+    (any(fmi_active, params) || fmi_active(t)) && throw(
+        ArgumentError(
+            "FMIComponent directional derivatives support states and inputs, not parameters or time."
+        )
+    )
+    fmi_directional_derivatives(wrapper) || throw(
+        ArgumentError(
+            "This FMU does not provide directional derivatives; use AutoFiniteDiff()."
+        )
+    )
+    # FMIBase's capability helper prioritizes CS over ME in mixed-mode FMUs,
+    # even when the loaded instance is ME. Check ME above and use the C API directly.
+    fn = Libdl.dlsym(wrapper.fmu.libHandle, fmi_directional_symbol(wrapper))
+    values = wrapper(
+        ForwardDiff.value.(states), ForwardDiff.value.(inputs),
+        ForwardDiff.value.(params), ForwardDiff.value(t)
+    )
+    unknowns = vcat(wrapper.derivative_value_references, wrapper.output_value_references)
+    knowns = vcat(wrapper.state_value_references, wrapper.input_value_references)
+    tangents = zeros(length(values), N)
+    seed = zeros(length(knowns))
+    sensitivity = zeros(length(values))
+    for j in 1:N
+        for (i, x) in enumerate(states)
+            seed[i] = fmi_partial(x, j)
+        end
+        for (i, x) in enumerate(inputs)
+            seed[length(states) + i] = fmi_partial(x, j)
+        end
+        if !isempty(unknowns) && any(!iszero, seed)
+            directional_derivative!(wrapper, fn, unknowns, knowns, seed, sensitivity)
+            tangents[:, j] .= sensitivity
+        end
+    end
+    return [
+        ForwardDiff.Dual{Tag}(V(values[i]), ForwardDiff.Partials(ntuple(j -> V(tangents[i, j]), N)))
+            for i in eachindex(values)
+    ]
 end
 
 """
