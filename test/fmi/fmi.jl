@@ -5,6 +5,29 @@ import ModelingToolkit as MTK
 
 const FMU_DIR = joinpath(@__DIR__, "fmus")
 
+@testset "String, Integer and Boolean parameters" begin
+    ext = Base.get_extension(MTK, :MTKFMIExt)
+    for version in (2, 3)
+        fmu = loadFMU("IO", "Dymola", "2023x", "$version.0"; type = :ME)
+        @named io = MTK.FMIComponent(Val(version); fmu, type = :ME)
+        wrapper = MTK.getdefault(io.wrapper)
+        values = Dict("p_real" => 1.25, "p_integer" => 7, "p_boolean" => true,
+            "p_enumeration" => 2, "p_string" => "parameter test")
+        params = [values[first(FMI.valueReferenceToString(fmu.modelDescription, vr))]
+                  for vr in wrapper.param_value_references]
+        try
+            instance = ext.get_instance_ME!(wrapper, Float64[], params, 0.0)
+            names = ["p_real", "p_integer", "p_boolean"]
+            @test FMI.getValue(instance, names) == [values[name] for name in names]
+            get_string = version == 2 ? FMI.fmi2GetString : FMI.fmi3GetString
+            @test get_string(instance, "p_string") == values["p_string"]
+        finally
+            ext.reset_instance!(wrapper)
+            unloadFMU(fmu)
+        end
+    end
+end
+
 @testset "Standalone pendulum model" begin
     fmu = loadFMU("SpringPendulum1D", "Dymola", "2022x"; type = :ME)
     truesol = FMI.simulate(

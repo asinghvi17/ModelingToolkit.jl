@@ -383,7 +383,10 @@ function fmi_variables_to_mtk_variables!(
         obseqs, defs = Dict(); parameters = false, postprocess_variable = identity
     )
     for (valRef, varnames) in varmap
-        stateT = FMI.dataTypeForValueReference(fmu, valRef)
+        variable = first(FMI.modelVariablesForValueReference(fmu.modelDescription, valRef))
+        stateT = variable isa FMI.fmi3VariableEnumeration ? FMI.fmi3Int64 :
+            FMI.dataTypeForValueReference(fmu, valRef)
+        stateT in (FMI.fmi2String, FMI.fmi3String) && (stateT = String)
         snames = Symbol[]
         ders = Int[]
         for name in varnames
@@ -548,12 +551,7 @@ function get_instance_common!(wrapper::FMI2InstanceWrapper, inputs, params, t, t
             Csize_t(length(inputs)), inputs
         )
     end
-    if !isempty(params)
-        @statuscheck FMI.fmi2SetReal(
-            wrapper.instance, wrapper.param_value_references,
-            Csize_t(length(wrapper.param_value_references)), params
-        )
-    end
+    set_parameters!(wrapper, params)
     stop_time_defined = t_end === nothing ? FMI.fmi2False : FMI.fmi2True
     stop_time = something(t_end, t)
     @statuscheck FMI.fmi2SetupExperiment(
@@ -703,6 +701,47 @@ function FMI3InstanceWrapper(fmu, ders, states, outputs, params, inputs)
     return FMI3InstanceWrapper(fmu, ders, states, outputs, params, inputs, nothing, zeros(FMI.fmi3Float64, length(states)), zeros(FMI.fmi3Float64, length(outputs)), zeros(FMI.fmi3Float64, length(states) + length(outputs)))
 end
 
+# Select setters from the FMU metadata: Boolean and Integer share a C type in FMI 2.
+function set_parameters!(wrapper::FMI2InstanceWrapper, params)
+    for (vr, value) in zip(wrapper.param_value_references, params)
+        variable = first(FMI.modelVariablesForValueReference(wrapper.fmu.modelDescription, vr))
+        refs = FMI.fmi2ValueReference[vr]
+        if variable.Real !== nothing
+            @statuscheck FMI.fmi2SetReal(wrapper.instance, refs, FMI.fmi2Real[value])
+        elseif variable.Integer !== nothing || variable.Enumeration !== nothing
+            @statuscheck FMI.fmi2SetInteger(wrapper.instance, refs, FMI.fmi2Integer[value])
+        elseif variable.Boolean !== nothing
+            @statuscheck FMI.fmi2SetBoolean(wrapper.instance, refs, Bool[value])
+        elseif variable.String !== nothing
+            @statuscheck FMI.fmi2SetString(wrapper.instance, refs, String[value])
+        end
+    end
+    return nothing
+end
+
+function set_parameters!(wrapper::FMI3InstanceWrapper, params)
+    for (vr, value) in zip(wrapper.param_value_references, params)
+        variable = first(FMI.modelVariablesForValueReference(wrapper.fmu.modelDescription, vr))
+        set_parameter!(wrapper, variable, vr, value)
+    end
+    return nothing
+end
+
+for type in (
+    :Float32, :Float64, :Int8, :UInt8, :Int16, :UInt16,
+    :Int32, :UInt32, :Int64, :UInt64, :Boolean, :String, :Enumeration
+)
+    variable_type = getproperty(FMI, Symbol(:fmi3Variable, type))
+    setter = Symbol(:fmi3Set, type === :Enumeration ? :Int64 : type)
+    value_type = type === :String ? String :
+                 type === :Boolean ? Bool :
+                 getproperty(FMI, Symbol(:fmi3, type === :Enumeration ? :Int64 : type))
+    @eval function set_parameter!(wrapper::FMI3InstanceWrapper, ::$variable_type, vr, value)
+        @statuscheck FMI.$setter(wrapper.instance, FMI.fmi3ValueReference[vr], $value_type[value])
+        return nothing
+    end
+end
+
 Base.nameof(::FMI3InstanceWrapper) = :FMI3InstanceWrapper
 
 """
@@ -715,12 +754,7 @@ of `wrapper.input_value_references`. `params` should be in the order of
 `wrapper.param_value_references`. `t` is the current time. Returns `wrapper.instance`.
 """
 function get_instance_common!(wrapper::FMI3InstanceWrapper, inputs, params, t, t_end = nothing)
-    if !isempty(params)
-        @statuscheck FMI.fmi3SetFloat64(
-            wrapper.instance, wrapper.param_value_references,
-            params
-        )
-    end
+    set_parameters!(wrapper, params)
     stop_time_defined = t_end === nothing ? FMI.fmi3False : FMI.fmi3True
     stop_time = something(t_end, t)
     @statuscheck FMI.fmi3EnterInitializationMode(
@@ -816,7 +850,7 @@ function reset_instance!(wrapper::FMI3InstanceWrapper)
 end
 
 @register_array_symbolic (fn::FMI2InstanceWrapper)(
-    states::Vector{<:Real}, inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real
+    states::Vector{<:Real}, inputs::Vector{<:Real}, params::Vector, t::Real
 ) begin
     size = (length(states) + length(fn.output_value_references),)
     eltype = eltype(states)
@@ -825,7 +859,7 @@ end
 
 @register_array_symbolic (fn::FMI3InstanceWrapper)(
     wrapper::FMI3InstanceWrapper, states::Vector{<:Real},
-    inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real
+    inputs::Vector{<:Real}, params::Vector, t::Real
 ) begin
     size = (length(states) + length(fn.output_value_references),)
     eltype = eltype(states)
@@ -851,10 +885,11 @@ function (wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper})(
     # Defined in FMIBase.jl/src/eval.jl
     # Doesn't seem to be documented, but somehow this is the only way to
     # propagate inputs to the FMU consistently. I have no idea why.
-    instance(;
-        x = states, u = inputs, u_refs = wrapper.input_value_references,
-        p = params, p_refs = wrapper.param_value_references, t = t
-    )
+    # FMIBase's evaluation interface accepts only real-valued parameters.
+    if wrapper.fmu.executionConfig.set_p_every_step
+        set_parameters!(wrapper, params)
+    end
+    instance(; x = states, u = inputs, u_refs = wrapper.input_value_references, t = t)
     # the spec requires completing the step before getting updated derivative/output values
     partiallyCompleteIntegratorStep(wrapper)
     instance(;
@@ -919,7 +954,7 @@ end
 
 @register_array_symbolic (fn::FMI2CSFunctor)(
     wrapper::FMI2InstanceWrapper, states::Vector{<:Real},
-    inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real
+    inputs::Vector{<:Real}, params::Vector, t::Real
 ) begin
     size = (length(states) + length(fn.output_value_references),)
     eltype = eltype(states)
@@ -1035,7 +1070,7 @@ end
 
 @register_array_symbolic (fn::FMI3CSFunctor)(
     wrapper::FMI3InstanceWrapper, states::Vector{<:Real},
-    inputs::Vector{<:Real}, params::Vector{<:Real}, t::Real
+    inputs::Vector{<:Real}, params::Vector, t::Real
 ) begin
     size = (length(states) + length(fn.output_value_references),)
     eltype = eltype(states)
