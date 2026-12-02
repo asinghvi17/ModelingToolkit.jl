@@ -5,6 +5,16 @@ import ModelingToolkit as MTK
 
 const FMU_DIR = joinpath(@__DIR__, "fmus")
 
+@testset "FMI 2 derivative aliases" begin
+    fmu = loadFMU(get_model_filename("RobotRR", "Dymola", "2023x"); type = :ME)
+    try
+        # The revolute joint and the link body alias the same state derivative.
+        @test_nowarn MTK.FMIComponent(Val(2); fmu, type = :ME, name = :robot)
+    finally
+        unloadFMU(fmu)
+    end
+end
+
 @testset "Standalone pendulum model" begin
     fmu = loadFMU("SpringPendulum1D", "Dymola", "2022x"; type = :ME)
     truesol = FMI.simulate(

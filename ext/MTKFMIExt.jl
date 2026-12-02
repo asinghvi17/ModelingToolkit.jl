@@ -195,8 +195,17 @@ function MTK.FMIComponent(
         idx === nothing || push!(derivative_order, states[idx])
         return var
     end
+    derivative_names = FMI.getDerivateValueReferencesAndNames(fmu)
+    if Ver == 2
+        # ModelStructure selects the canonical derivative; aliases must not add states.
+        md = fmu.modelDescription
+        for derivative in something(md.modelStructure.derivatives, [])
+            var = md.modelVariables[derivative.index]
+            derivative_names[var.valueReference] = [var.name]
+        end
+    end
     fmi_variables_to_mtk_variables!(
-        fmu, FMI.getDerivateValueReferencesAndNames(fmu), value_references, dervars,
+        fmu, derivative_names, value_references, dervars,
         states, der_observed; postprocess_variable = derivative_order_postprocess
     )
     @assert length(derivative_order) == length(dervars)
