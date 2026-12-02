@@ -163,7 +163,8 @@ function MTK.FMIComponent(
     # parse states
     fmi_variables_to_mtk_variables!(
         fmu, FMI.getStateValueReferencesAndNames(fmu),
-        value_references, diffvars, states, observed
+        value_references, diffvars, states, observed;
+        value_reference_order = fmu.modelDescription.stateValueReferences
     )
     # create a symbolic variable __mtk_internal_u to pass to the relevant registered
     # functions as the state vector
@@ -197,7 +198,8 @@ function MTK.FMIComponent(
     end
     fmi_variables_to_mtk_variables!(
         fmu, FMI.getDerivateValueReferencesAndNames(fmu), value_references, dervars,
-        states, der_observed; postprocess_variable = derivative_order_postprocess
+        states, der_observed; postprocess_variable = derivative_order_postprocess,
+        value_reference_order = fmu.modelDescription.derivativeValueReferences
     )
     @assert length(derivative_order) == length(dervars)
 
@@ -376,13 +378,18 @@ defaults.
   variables instead of `@variables`.
 - `postprocess_variable`: A function applied to each created variable that should
   return the updated variable. This is useful to add metadata to variables.
+- `value_reference_order`: The order in which to create variables. States and derivatives
+  must follow the FMU's native order, since FMIBase passes full state and derivative
+  buffers directly to the FMU without reordering them by value reference.
 """
 function fmi_variables_to_mtk_variables!(
         fmu::Union{FMI.FMU2, FMI.FMU3}, varmap::AbstractDict,
         value_references::AbstractDict, truevars, allvars,
-        obseqs, defs = Dict(); parameters = false, postprocess_variable = identity
+        obseqs, defs = Dict(); parameters = false, postprocess_variable = identity,
+        value_reference_order = keys(varmap)
     )
-    for (valRef, varnames) in varmap
+    for valRef in value_reference_order
+        varnames = varmap[valRef]
         stateT = FMI.dataTypeForValueReference(fmu, valRef)
         snames = Symbol[]
         ders = Int[]
@@ -475,12 +482,11 @@ mutable struct FMI2InstanceWrapper
     """
     const fmu::FMI.FMU2
     """
-    The value references for derivatives of states of the FMU, in the order that the
-    caller expects them to be returned when calling this struct.
+    The value references for derivatives of states of the FMU, in native derivative order.
     """
     const derivative_value_references::Vector{FMI.fmi2ValueReference}
     """
-    The value references for the states of the FMU.
+    The value references for the states of the FMU, in native state order.
     """
     const state_value_references::Vector{FMI.fmi2ValueReference}
     """
@@ -656,10 +662,12 @@ mutable struct FMI3InstanceWrapper
     """
     const fmu::FMI.FMU3
     """
-    The value references for derivatives of states of the FMU, in the order that the
-    caller expects them to be returned when calling this struct.
+    The value references for derivatives of states of the FMU, in native derivative order.
     """
     const derivative_value_references::Vector{FMI.fmi3ValueReference}
+    """
+    The value references for the states of the FMU, in native state order.
+    """
     const state_value_references::Vector{FMI.fmi3ValueReference}
     """
     The value references for outputs of the FMU, in the order that the caller expects
@@ -938,7 +946,7 @@ the value being the output vector if the FMU has output variables. `o` should co
 Initializes the FMU. Only for use with CoSimulation FMUs.
 """
 function fmiCSInitialize!(m, o, ctx::FMI2CSFunctor, integrator)
-    states = isdefined(m, :states) ? m.states : ()
+    states = isdefined(m, :states) ? m.states : Float64[]
     inputs = o.inputs
     params = o.params
     t = o.t
@@ -971,7 +979,7 @@ periodically to communicte with the CoSimulation FMU. Has the same requirements 
 """
 function fmiCSStep!(m, o, ctx::FMI2CSFunctor, integrator)
     wrapper = o.wrapper
-    states = isdefined(m, :states) ? m.states : ()
+    states = isdefined(m, :states) ? m.states : Float64[]
     inputs = o.inputs
     params = o.params
     t = o.t
@@ -1046,7 +1054,7 @@ end
     $(TYPEDSIGNATURES)
 """
 function fmiCSInitialize!(m, o, ctx::FMI3CSFunctor, integrator)
-    states = isdefined(m, :states) ? m.states : ()
+    states = isdefined(m, :states) ? m.states : Float64[]
     inputs = o.inputs
     params = o.params
     t = o.t
@@ -1073,7 +1081,7 @@ end
 """
 function fmiCSStep!(m, o, ctx::FMI3CSFunctor, integrator)
     wrapper = o.wrapper
-    states = isdefined(m, :states) ? m.states : ()
+    states = isdefined(m, :states) ? m.states : Float64[]
     inputs = o.inputs
     params = o.params
     t = o.t
