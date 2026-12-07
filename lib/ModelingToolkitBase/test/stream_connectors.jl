@@ -724,3 +724,25 @@ end
     term = Symbolics.STerm(ModelingToolkitBase.instream_rt, [Val(1), Val(1), x, y, a, b]; type = Real, shape = UnitRange{Int}[])
     @test isequal(term, SU.scalarize(term))
 end
+
+@testset "Open boundary connector" begin
+    @connector function BoundaryPort(; name)
+        vars = @variables potential(t) flow(t) [connect = Flow]
+        return System(Equation[], t, vars, []; name)
+    end
+    @named port = BoundaryPort()
+    @named boundary = System([port.potential ~ 2 * port.flow], t; systems = [port])
+    boundary = complete(boundary; flatten = false)
+    opened = open_connectors(boundary, [boundary.port])
+    flow = boundary.port.flow
+    @test !any(eq -> isequal(eq, 0 ~ flow), equations(expand_connections(opened)))
+    compiled = mtkcompile(opened; inputs = [flow], outputs = [boundary.port.potential])
+    @test !any(eq -> isequal(eq, 0 ~ flow), equations(compiled))
+    @test mtkcompile(
+        boundary;
+        open_connectors = [boundary.port],
+        inputs = [flow],
+        outputs = [boundary.port.potential],
+    ) isa System
+    @test_throws ArgumentError mtkcompile(boundary; inputs = [flow])
+end

@@ -96,6 +96,8 @@ once — calling `mtkcompile` on an already-compiled system throws
 - `fully_determined = true`: Whether to throw an error when the system is unbalanced, i.e.
   when the number of equations differs from the number of unknowns after `inputs` and
   `disturbance_inputs` have been removed. Passing `false` (or `nothing`) skips the check.
+- `open_connectors = []`: Connector subsystems to leave open at the boundary.
+  Equivalent to applying [`open_connectors`](@ref) before compilation.
 - `additional_passes = ()`: A collection of functions applied to the system, in order,
   after the built-in compilation passes have run. Each takes and returns a system.
 - `split = true`: Whether the compiled system uses the split parameter representation,
@@ -145,7 +147,7 @@ observed(csys)  # [y(t) ~ 2x(t)]
 function mtkcompile(
         sys::System; additional_passes = (),
         inputs = SymbolicT[], outputs = SymbolicT[],
-        disturbance_inputs = SymbolicT[],
+        disturbance_inputs = SymbolicT[], open_connectors = [],
         split = true, homotopy = true, verbose = nothing,
         print_underconstrained_variables = nothing, kwargs...
     )
@@ -155,6 +157,7 @@ function mtkcompile(
         :mtkcompile, :underconstrained_variables => InfoLevel
     )
     isscheduled(sys) && throw(RepeatedStructuralSimplificationError())
+    sys = ModelingToolkitBase.open_connectors(sys, open_connectors)
     warn_unbalanced_connectors(sys, verbose)
     if !homotopy
         sys = strip_homotopy(sys)
@@ -168,6 +171,7 @@ function mtkcompile(
     inputs = canonicalize_io(unwrap_vars(inputs), "input")
     outputs = canonicalize_io(unwrap_vars(outputs), "output")
     disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
+    check_open_connector_io(sys, Iterators.flatten((inputs, outputs)))
     newsys = _mtkcompile(
         sys;
         inputs, outputs, disturbance_inputs, additional_passes, verbose,
