@@ -150,6 +150,28 @@ end
         @test sol[sys.resistor.v] == sol[sys.source.p.v] - sol[sys.capacitor.p.v]
     end
 end
+@testset "Open boundary connector" begin
+    @named port_1 = Pin()
+    @named port_10 = Pin()
+    @named boundary = System(
+        [port_1.v ~ 2 * port_1.i, port_10.v ~ 0], t; systems = [port_1, port_10]
+    )
+    boundary = complete(boundary; flatten = false)
+    opened = open_connectors(boundary, [boundary.port_1])
+    eqs = equations(expand_connections(opened))
+    @test !any(eq -> isequal(eq, 0 ~ boundary.port_1.i), eqs)
+    @test any(eq -> isequal(eq, 0 ~ boundary.port_10.i), eqs)
+    @test mtkcompile(
+        opened; inputs = [boundary.port_1.i], outputs = [boundary.port_1.v]
+    ) isa System
+    @test mtkcompile(
+        boundary; open_connectors = [boundary.port_1],
+        inputs = [boundary.port_1.i], outputs = [boundary.port_1.v]
+    ) isa System
+    @test_throws ArgumentError mtkcompile(boundary; inputs = [boundary.port_1.i])
+    @test mtkcompile(boundary; outputs = [boundary.port_1.i]) isa System
+end
+
 #using Plots
 #plot(sol)
 

@@ -717,6 +717,7 @@ function _generate_connectionsets!(
     return add_domain_connection_edge!(connection_state, domain_hyperedge)
 end
 
+"""System metadata key storing paths of open root connectors."""
 struct OpenConnectors end
 
 is_open_connector_path(path, paths) = any(paths) do prefix
@@ -724,33 +725,40 @@ is_open_connector_path(path, paths) = any(paths) do prefix
 end
 
 """
-    open_connectors(sys, connectors)
+    $(TYPEDSIGNATURES)
 
 Return a copy of `sys` with the given connector subsystems left open at its boundary.
 Their flows do not receive implicit zero-flow equations during connection expansion.
-Nested connectors and individual elements of connector arrays may be selected.
-Stream connectors are not supported.
+Select connectors of `sys`, connectors nested inside those root connectors, or individual
+elements of connector arrays. Apply this function before `complete` or
+`expand_connections`. Stream connectors are an error.
+
+Only the root system's marker is used: a subsystem's marker is ignored when it is
+`compose`d into a parent. `extend` unions the open connector sets of both systems.
 """
 function open_connectors(sys::AbstractSystem, connectors)
     isempty(connectors) && return sys
-    paths = copy(getmetadata(sys, OpenConnectors, Vector{Symbol}[]))
+    isempty(get_systems(sys)) &&
+        throw(ArgumentError("open_connectors must be applied before `complete`/`expand_connections`"))
+    paths = copy(getmetadata(sys, OpenConnectors, Vector{Symbol}[])::Vector{Vector{Symbol}})
     for connector in connectors
         connector isa AbstractSystem ||
             throw(ArgumentError("open_connectors expects connector subsystems"))
         path = namespace_hierarchy(nameof(connector))
-        first(path) == nameof(sys) && popfirst!(path)
+        does_namespacing(sys) && first(path) == nameof(sys) && popfirst!(path)
         isempty(path) && throw(ArgumentError("Expected a connector subsystem of sys"))
         target = sys
         for segment in path
             idx = findfirst(s -> nameof(s) == segment, get_systems(target))
             idx === nothing && throw(ArgumentError("Connector is not a subsystem of sys"))
             target = get_systems(target)[idx]
+            isconnector(target) ||
+                throw(ArgumentError("Each path segment must be a connector of sys or nested inside one"))
         end
-        isconnector(target) || throw(ArgumentError("open_connectors expects connectors"))
         function check_streams(s)
             any(v -> get_connection_type(v) === Stream, unknowns(s)) &&
                 throw(ArgumentError("open_connectors does not support stream connectors"))
-            foreach(check_streams, get_systems(s))
+            return foreach(check_streams, get_systems(s))
         end
         check_streams(target)
         path in paths || push!(paths, path)
@@ -760,11 +768,12 @@ end
 
 function check_open_connector_io(sys, vars)
     isempty(vars) && return nothing
-    paths = getmetadata(sys, OpenConnectors, Vector{Symbol}[])
+    paths = getmetadata(sys, OpenConnectors, Vector{Symbol}[])::Vector{Vector{Symbol}}
     if isempty(get_systems(sys)) && get_parent(sys) !== nothing
         sys = get_parent(sys)
     end
     function check_connector(s, namespace)
+        is_domain_connector(s) && return
         isconnector(s) || return
         for v in unknowns(s)
             get_connection_type(v) === Flow || continue
@@ -777,7 +786,7 @@ function check_open_connector_io(sys, vars)
                 if isequal(base, flowbase) || isequal(base, renamespace(sys, flowbase))
                     throw(
                         ArgumentError(
-                            "Boundary flow $(var) requires open_connectors(sys, [connector]) before use as an input or output"
+                            "Boundary flow $(var) requires open_connectors(sys, [connector]) or mtkcompile(sys; open_connectors = [connector]) before use as an input"
                         )
                     )
                 end
@@ -786,6 +795,7 @@ function check_open_connector_io(sys, vars)
         for child in get_systems(s)
             check_connector(child, vcat(namespace, namespace_hierarchy(nameof(child))))
         end
+        return
     end
     for s in get_systems(sys)
         check_connector(s, namespace_hierarchy(nameof(s)))
@@ -807,7 +817,7 @@ function generate_connection_set(sys::AbstractSystem)
     # the root system isn't added to the namespace, which we handle by not namespacing it
     sys = toggle_namespacing(sys, false)
     sys = generate_connection_set!(
-        connection_state, negative_connection_state, sys, Symbol[], getmetadata(sys, OpenConnectors, Vector{Symbol}[])
+        connection_state, negative_connection_state, sys, Symbol[], getmetadata(sys, OpenConnectors, Vector{Symbol}[])::Vector{Vector{Symbol}}
     )
     remove_negative_connections!(connection_state, negative_connection_state)
 
@@ -886,7 +896,7 @@ should be empty. It is essential that the traversal is preorder.
 function generate_connection_set!(
         connection_state::ConnectionState,
         negative_connection_state::NegativeConnectionState,
-        sys::AbstractSystem, namespace::Vector{Symbol}, open_paths = Vector{Symbol}[]
+        sys::AbstractSystem, namespace::Vector{Symbol}, open_paths::Vector{Vector{Symbol}} = Vector{Symbol}[]
     )
     initial_len = length(namespace)
     res = _generate_connection_set!(
@@ -900,7 +910,7 @@ end
 function _generate_connection_set!(
         connection_state::ConnectionState,
         negative_connection_state::NegativeConnectionState,
-        sys::AbstractSystem, namespace::Vector{Symbol}, open_paths = Vector{Symbol}[]
+        sys::AbstractSystem, namespace::Vector{Symbol}, open_paths::Vector{Vector{Symbol}} = Vector{Symbol}[]
     )
     # This function recurses down the system tree. Each system adds its name and pops
     # it before returning. We don't add the root system, which is handled by assuming

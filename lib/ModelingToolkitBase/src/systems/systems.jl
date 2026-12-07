@@ -96,7 +96,7 @@ once — calling `mtkcompile` on an already-compiled system throws
 - `fully_determined = true`: Whether to throw an error when the system is unbalanced, i.e.
   when the number of equations differs from the number of unknowns after `inputs` and
   `disturbance_inputs` have been removed. Passing `false` (or `nothing`) skips the check.
-- `open_connectors = []`: Connector subsystems to leave open at the boundary.
+- `open_connectors = ()`: Connector subsystems to leave open at the boundary.
   Equivalent to applying [`open_connectors`](@ref) before compilation.
 - `additional_passes = ()`: A collection of functions applied to the system, in order,
   after the built-in compilation passes have run. Each takes and returns a system.
@@ -147,7 +147,7 @@ observed(csys)  # [y(t) ~ 2x(t)]
 function mtkcompile(
         sys::System; additional_passes = (),
         inputs = SymbolicT[], outputs = SymbolicT[],
-        disturbance_inputs = SymbolicT[], open_connectors = [],
+        disturbance_inputs = SymbolicT[], open_connectors = (),
         split = true, homotopy = true, verbose = nothing,
         print_underconstrained_variables = nothing, kwargs...
     )
@@ -171,7 +171,7 @@ function mtkcompile(
     inputs = canonicalize_io(unwrap_vars(inputs), "input")
     outputs = canonicalize_io(unwrap_vars(outputs), "output")
     disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
-    check_open_connector_io(sys, Iterators.flatten((inputs, outputs)))
+    check_open_connector_io(sys, inputs)
     newsys = _mtkcompile(
         sys;
         inputs, outputs, disturbance_inputs, additional_passes, verbose,

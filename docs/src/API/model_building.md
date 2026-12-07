@@ -89,6 +89,7 @@ macro.
 ```@docs
 connect
 domain_connect
+open_connectors
 @connector
 Connection
 ```
