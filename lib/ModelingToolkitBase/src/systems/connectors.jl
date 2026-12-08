@@ -733,6 +733,10 @@ Select connectors of `sys`, connectors nested inside those root connectors, or i
 elements of connector arrays. Apply this function before `complete` or
 `expand_connections`. Stream connectors are an error.
 
+[`mtkcompile`](@ref) automatically opens boundary connectors whose flow variables appear
+in `inputs`. Use this function explicitly for other boundary flows, such as outputs
+computed from the interior for co-simulation export.
+
 Only the root system's marker is used: a subsystem's marker is ignored when it is
 `compose`d into a parent. `extend` unions the open connector sets of both systems.
 """
@@ -766,8 +770,10 @@ function open_connectors(sys::AbstractSystem, connectors)
     return setmetadata(sys, OpenConnectors, paths)
 end
 
-function check_open_connector_io(sys, vars)
-    isempty(vars) && return nothing
+function open_input_connectors(sys, vars)
+    isempty(vars) && return sys
+    original_sys = sys
+    connectors = AbstractSystem[]
     paths = getmetadata(sys, OpenConnectors, Vector{Symbol}[])::Vector{Vector{Symbol}}
     if isempty(get_systems(sys)) && get_parent(sys) !== nothing
         sys = get_parent(sys)
@@ -784,11 +790,12 @@ function check_open_connector_io(sys, vars)
                 base, _ = split_indexed_var(var)
                 flowbase, _ = split_indexed_var(flow)
                 if isequal(base, flowbase) || isequal(base, renamespace(sys, flowbase))
-                    throw(
-                        ArgumentError(
-                            "Boundary flow $(var) requires open_connectors(sys, [connector]) or mtkcompile(sys; open_connectors = [connector]) before use as an input"
-                        )
-                    )
+                    connector = sys
+                    for segment in namespace
+                        connector = getproperty(connector, segment)
+                    end
+                    push!(connectors, connector)
+                    break
                 end
             end
         end
@@ -800,7 +807,8 @@ function check_open_connector_io(sys, vars)
     for s in get_systems(sys)
         check_connector(s, namespace_hierarchy(nameof(s)))
     end
-    return nothing
+    isempty(connectors) && return original_sys
+    return open_connectors(sys, unique(connectors))
 end
 
 """

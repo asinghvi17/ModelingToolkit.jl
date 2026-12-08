@@ -89,7 +89,9 @@ once — calling `mtkcompile` on an already-compiled system throws
 - `inputs`: Variables to treat as inputs. They are converted to parameters and are allowed
   to be unconnected, permitting models where `n_unknowns = n_equations - n_inputs`. Array
   variables must have known shape and be passed either whole or fully scalarized in sorted
-  order.
+  order. Root connector subsystems (including connectors nested inside them) are
+  automatically opened when any of their flow variables is an input, suppressing their
+  implicit zero-flow equations. Stream connectors cannot be opened.
 - `outputs`: Variables to treat as outputs of the compiled system.
 - `disturbance_inputs`: Inputs that represent disturbances. Like `inputs`, they are
   converted to parameters and excluded from the equation/unknown balance check.
@@ -97,7 +99,9 @@ once — calling `mtkcompile` on an already-compiled system throws
   when the number of equations differs from the number of unknowns after `inputs` and
   `disturbance_inputs` have been removed. Passing `false` (or `nothing`) skips the check.
 - `open_connectors = ()`: Connector subsystems to leave open at the boundary.
-  Equivalent to applying [`open_connectors`](@ref) before compilation.
+  Equivalent to applying [`open_connectors`](@ref) before compilation. This supplements
+  the connectors automatically opened by `inputs`, for example for boundary flow outputs
+  computed from the interior.
 - `additional_passes = ()`: A collection of functions applied to the system, in order,
   after the built-in compilation passes have run. Each takes and returns a system.
 - `split = true`: Whether the compiled system uses the split parameter representation,
@@ -171,7 +175,7 @@ function mtkcompile(
     inputs = canonicalize_io(unwrap_vars(inputs), "input")
     outputs = canonicalize_io(unwrap_vars(outputs), "output")
     disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
-    check_open_connector_io(sys, inputs)
+    sys = open_input_connectors(sys, inputs)
     newsys = _mtkcompile(
         sys;
         inputs, outputs, disturbance_inputs, additional_passes, verbose,

@@ -157,6 +157,8 @@ end
         [port_1.v ~ 2 * port_1.i, port_10.v ~ 0], t; systems = [port_1, port_10]
     )
     boundary = complete(boundary; flatten = false)
+    @test ModelingToolkitBase.open_input_connectors(boundary, []) === boundary
+    @test ModelingToolkitBase.open_input_connectors(boundary, ModelingToolkitBase.unwrap_vars([boundary.port_1.v])) === boundary
     opened = open_connectors(boundary, [boundary.port_1])
     eqs = equations(expand_connections(opened))
     @test !any(eq -> isequal(eq, 0 ~ boundary.port_1.i), eqs)
@@ -168,7 +170,59 @@ end
         boundary; open_connectors = [boundary.port_1],
         inputs = [boundary.port_1.i], outputs = [boundary.port_1.v]
     ) isa System
-    @test_throws ArgumentError mtkcompile(boundary; inputs = [boundary.port_1.i])
+    automatic = mtkcompile(
+        boundary; inputs = [boundary.port_1.i], outputs = [boundary.port_1.v]
+    )
+    explicit = mtkcompile(
+        opened; inputs = [boundary.port_1.i], outputs = [boundary.port_1.v]
+    )
+    @test isequal(equations(automatic), equations(explicit))
+    @test isequal(observed(automatic), observed(explicit))
+    @test isequal(parameters(automatic), parameters(explicit))
+
+    @connector function NestedBoundaryPort(; name)
+        @named pin = Pin()
+        System(Equation[], t; name, systems = [pin])
+    end
+    @named nested = NestedBoundaryPort()
+    @named nested_boundary = System(
+        [nested.pin.v ~ 2 * nested.pin.i], t; systems = [nested]
+    )
+    @test mtkcompile(
+        nested_boundary; inputs = [nested.pin.i], outputs = [nested.pin.v]
+    ) isa System
+
+    @connector function ArrayBoundaryPort(; name)
+        vars = @variables v(t)[1:2] i(t)[1:2] [connect = Flow]
+        System(Equation[], t, vars, []; name)
+    end
+    @named array_port = ArrayBoundaryPort()
+    @named array_boundary = System(
+        [array_port.v ~ 2 .* array_port.i], t; systems = [array_port]
+    )
+    @test mtkcompile(
+        array_boundary; inputs = [array_port.i], outputs = [array_port.v]
+    ) isa System
+    @test mtkcompile(
+        array_boundary; inputs = collect(array_port.i), outputs = [array_port.v]
+    ) isa System
+
+    @named ports[1:2] = Pin()
+    @named ports_boundary = System(
+        [ports[1].v ~ 2 * ports[1].i, ports[2].v ~ 0], t; systems = ports
+    )
+    @test mtkcompile(
+        ports_boundary; inputs = [ports[1].i], outputs = [ports[1].v]
+    ) isa System
+
+    @connector function StreamBoundaryPort(; name)
+        vars = @variables p(t) f(t) [connect = Flow] h(t) [connect = Stream]
+        System(Equation[], t, vars, []; name)
+    end
+    @named stream_port = StreamBoundaryPort()
+    @named stream_boundary = System(Equation[], t; systems = [stream_port])
+    @test_throws ArgumentError mtkcompile(stream_boundary; inputs = [stream_port.f])
+    @test_throws ArgumentError open_connectors(stream_boundary, [stream_port])
     @test mtkcompile(boundary; outputs = [boundary.port_1.i]) isa System
 end
 
