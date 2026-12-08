@@ -3449,13 +3449,6 @@ function extend(
         kvp[1] == MutableCacheKey && continue
         meta = Base.ImmutableDict(meta, kvp)
     end
-    boundary_paths = union(
-        getmetadata(basesys, BoundaryConnectors, Vector{Symbol}[])::Vector{Vector{Symbol}},
-        getmetadata(sys, BoundaryConnectors, Vector{Symbol}[])::Vector{Vector{Symbol}}
-    )
-    if !isempty(boundary_paths)
-        meta = Base.ImmutableDict(meta, BoundaryConnectors => boundary_paths)
-    end
     syss = union(get_systems(basesys), get_systems(sys))
     args = length(ivs) == 0 ? (eqs, nothing, sts, ps, brs) : (eqs, ivs[1], sts, ps, brs)
     kwargs = (

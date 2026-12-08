@@ -25,15 +25,20 @@ This documentation page lists utilities that are useful for working with inputs 
 ## [Connector flows as inputs and outputs](@id connector_flow_io)
 
 The `inputs` and `disturbance_inputs` keywords of [`mtkcompile`](@ref) specify variables
-supplied externally, while `outputs` specifies variables to retain as outputs. Listing a
-connector's `Flow` variable in any of these keywords automatically treats its owning
-connector as an open boundary: connection expansion omits its singleton equation
-`0 ~ flow`. For example, listing a pin's current `pin.i` as an output opens that pin.
-Listing a potential variable, such as the
-voltage `pin.v`, never opens a connector; a potential output alone leaves the zero-flow
-equation unchanged. A flow input, disturbance input, or output on a stream connector
-throws an error. If opening a connector for a flow output leaves the model unbalanced,
-the diagnostic identifies that flow output as a reason the connector was opened.
+supplied externally, while `outputs` specifies variables to retain as outputs. If a `Flow`
+variable of one of the compiled system's own top-level connectors (including connector-array
+elements or a connector nested in one) is listed in any of these keywords, its owning
+connector is treated as an open boundary and its implicit `0 ~ flow` equation is omitted.
+This also applies when that connector is connected inside the model. Flows of subcomponents'
+connectors, such as `R.p.i`, are unaffected.
+
+For example, listing a top-level pin's current `pin.i` as an output opens that pin.
+Listing a potential variable, such as the voltage `pin.v`, never opens a connector; a
+potential output alone leaves the zero-flow equation unchanged. A flow input, disturbance
+input, or output on a stream connector throws an error. If compiling a model with a flow
+output fails, a warning identifies the connector opened because its flow is an output,
+and the original error is preserved. An exposed boundary flow output must have a
+determining equation, even with `fully_determined = false`.
 
 ## Generating a dynamics function with inputs, ``f``
 

@@ -733,7 +733,7 @@ function _open_boundary_connectors(sys, inputs, outputs)
     else
         sys
     end
-    paths = copy(getmetadata(hierarchy, BoundaryConnectors, Vector{Symbol}[])::Vector{Vector{Symbol}})
+    paths = Vector{Symbol}[]
     matched = false
     function has_streams(s)
         return any(v -> get_connection_type(v) === Stream, get_unknowns(s)) ||
@@ -765,7 +765,9 @@ function _open_boundary_connectors(sys, inputs, outputs)
                 if !input_flow
                     for output in outputs
                         matches(output) || continue
-                        any(isequal(output), output_flows) || push!(output_flows, output)
+                        base, _ = split_indexed_var(output)
+                        matched_flow = SU.substitute(output, Dict(base => flowbase))
+                        any(isequal(matched_flow), output_flows) || push!(output_flows, matched_flow)
                     end
                 end
             end
@@ -808,17 +810,6 @@ function _check_boundary_flow_outputs(sys, flows)
     return nothing
 end
 
-function _with_boundary_output_context(err, paths)
-    isempty(paths) && return err
-    T = typeof(err)
-    # Both compilation backends define these structural balance exceptions.
-    nameof(T) in (:ExtraVariablesSystemException, :ExtraEquationsSystemException) || return err
-    fieldcount(T) == 1 && fieldtype(T, 1) <: AbstractString || return err
-    context = join(map(paths) do path
-        "Connector `$(join(path, NAMESPACE_SEPARATOR))` was opened because its flow is an output."
-    end, "\n")
-    return T(string(getfield(err, 1), "\n", context))
-end
 
 """
     $(TYPEDSIGNATURES)

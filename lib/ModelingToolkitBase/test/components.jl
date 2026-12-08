@@ -284,14 +284,34 @@ end
     @test_throws "flow output on a stream connector" mtkcompile(
         stream_boundary; outputs = [stream_port.f]
     )
-    # An output-only flow no longer receives the artificial zero of a closed connector.
-    @test_throws "Connector `port_1` was opened because its flow is an output" mtkcompile(
-        boundary; outputs = [boundary.port_1.i]
-    )
+    # Keep the original structural error and report boundary context separately.
+    balance_error = if @isdefined(ModelingToolkit)
+        ModelingToolkit.StateSelection.ExtraVariablesSystemException
+    else
+        ModelingToolkitBase.ExtraVariablesSystemException
+    end
+    @test_logs (:warn, r"Connector `port_1` was opened because its flow is an output") begin
+        @test_throws balance_error mtkcompile(boundary; outputs = [boundary.port_1.i])
+    end
     @named unbalanced_boundary = System(Equation[], t; systems = [port_1])
-    @test_throws "Connector `port_1` was opened because its flow is an output" mtkcompile(
-        unbalanced_boundary; inputs = [port_1.v], outputs = [port_1.i]
-    )
+    for fully_determined in (true, false, nothing)
+        @test_logs (:warn, r"Connector `port_1` was opened because its flow is an output") begin
+            @test_throws ModelingToolkitBase.ExtraVariablesSystemException mtkcompile(
+                unbalanced_boundary; inputs = [port_1.v], outputs = [port_1.i], fully_determined
+            )
+        end
+    end
+    if @isdefined(ModelingToolkit)
+        @named c0 = System(
+            [port_1.v ~ 2 * port_1.i], t; systems = [port_1]
+        )
+        @test_logs (:warn, r"Connector `port_1` was opened because its flow is an output") begin
+            @test_throws ModelingToolkit.IONotFoundError mtkcompile(
+                c0; outputs = [c0.port_1.i]
+            )
+        end
+    end
+
 end
 
 #using Plots
