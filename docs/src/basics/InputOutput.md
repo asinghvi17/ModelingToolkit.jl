@@ -22,6 +22,19 @@ While many uses of ModelingToolkit for simulation do not require the user to thi
 
 This documentation page lists utilities that are useful for working with inputs and outputs in ModelingToolkit.
 
+## [Connector flows as inputs and outputs](@id connector_flow_io)
+
+The `inputs` and `disturbance_inputs` keywords of [`mtkcompile`](@ref) specify variables
+supplied externally, while `outputs` specifies variables to retain as outputs. Listing a
+connector's `Flow` variable in any of these keywords automatically treats its owning
+connector as an open boundary: connection expansion omits its singleton equation
+`0 ~ flow`. For example, listing a pin's current `pin.i` as an output opens that pin.
+Listing a potential variable, such as the
+voltage `pin.v`, never opens a connector; a potential output alone leaves the zero-flow
+equation unchanged. A flow input, disturbance input, or output on a stream connector
+throws an error. If opening a connector for a flow output leaves the model unbalanced,
+the diagnostic identifies that flow output as a reason the connector was opened.
+
 ## Generating a dynamics function with inputs, ``f``
 
 ModelingToolkit can generate the dynamics of a system, the function ``M\dot x = f(x, u, p, t)`` above, such that the user can pass not only the state ``x`` and parameters ``p`` but also an external input ``u``. To this end, the function [`ModelingToolkit.generate_control_function`](@ref) exists.

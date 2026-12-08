@@ -150,37 +150,47 @@ end
         @test sol[sys.resistor.v] == sol[sys.source.p.v] - sol[sys.capacitor.p.v]
     end
 end
-@testset "Open boundary connector" begin
+@testset "Flow variables at connector boundaries" begin
     @named port_1 = Pin()
     @named port_10 = Pin()
     @named boundary = System(
         [port_1.v ~ 2 * port_1.i, port_10.v ~ 0], t; systems = [port_1, port_10]
     )
     boundary = complete(boundary; flatten = false)
-    @test ModelingToolkitBase.open_input_connectors(boundary, []) === boundary
-    @test ModelingToolkitBase.open_input_connectors(
-        boundary, ModelingToolkitBase.unwrap_vars([boundary.port_1.v])
-    ) === boundary
-    opened = open_connectors(boundary, [boundary.port_1])
-    eqs = equations(expand_connections(opened))
+    prepared, _, _ = ModelingToolkitBase._open_boundary_connectors(
+        boundary, ModelingToolkitBase.unwrap_vars([boundary.port_1.i]), []
+    )
+    eqs = equations(expand_connections(prepared))
     @test !any(eq -> isequal(eq, 0 ~ boundary.port_1.i), eqs)
     @test any(eq -> isequal(eq, 0 ~ boundary.port_10.i), eqs)
-    @test mtkcompile(
-        opened; inputs = [boundary.port_1.i], outputs = [boundary.port_1.v]
-    ) isa System
-    @test mtkcompile(
-        boundary; open_connectors = [boundary.port_1],
-        inputs = [boundary.port_1.i], outputs = [boundary.port_1.v]
-    ) isa System
     automatic = mtkcompile(
         boundary; inputs = [boundary.port_1.i], outputs = [boundary.port_1.v]
     )
-    explicit = mtkcompile(
-        opened; inputs = [boundary.port_1.i], outputs = [boundary.port_1.v]
+    expected = mtkcompile(
+        prepared; inputs = [boundary.port_1.i], outputs = [boundary.port_1.v]
     )
-    @test isequal(equations(automatic), equations(explicit))
-    @test isequal(observed(automatic), observed(explicit))
-    @test isequal(parameters(automatic), parameters(explicit))
+    @test isequal(equations(automatic), equations(expected))
+    @test isequal(observed(automatic), observed(expected))
+    @test isequal(parameters(automatic), parameters(expected))
+
+    # A potential input and a flow output reverse the boundary causality.
+    flow_output = mtkcompile(
+        boundary; inputs = [boundary.port_1.v], outputs = [boundary.port_1.i]
+    )
+    port_values = Dict(
+        value(boundary.port_1.v) => 6.0, value(boundary.port_1.i) => 3.0,
+        value(boundary.port_10.v) => 0.0, value(boundary.port_10.i) => 0.0
+    )
+    @test all([equations(flow_output); observed(flow_output)]) do eq
+        residual = SU.substitute(eq.rhs - eq.lhs, port_values; fold = Val(true))
+        iszero(SU.unwrap_const(residual)) === true
+    end
+    # A potential output alone must preserve the closed connector's zero flow.
+    potential_boundary, _, _ = ModelingToolkitBase._open_boundary_connectors(
+        boundary, [], ModelingToolkitBase.unwrap_vars([boundary.port_1.v])
+    )
+    @test potential_boundary === boundary
+    @test mtkcompile(boundary; outputs = [boundary.port_1.v]) isa System
 
     @connector function NestedBoundaryPort(; name)
         @named pin = Pin()
@@ -191,49 +201,44 @@ end
     @named nested_boundary = System(
         [nested.pin.v ~ 2 * nested.pin.i, nested.pin2.v ~ 0], t; systems = [nested]
     )
-    nested_opened = ModelingToolkitBase.open_input_connectors(
-        nested_boundary, ModelingToolkitBase.unwrap_vars([nested.pin.i])
+    nested_prepared, _, _ = ModelingToolkitBase._open_boundary_connectors(
+        nested_boundary, ModelingToolkitBase.unwrap_vars([nested.pin.i]), []
     )
-    nested_eqs = equations(expand_connections(nested_opened))
+    nested_eqs = equations(expand_connections(nested_prepared))
     @test any(eq -> isequal(eq, 0 ~ nested.pin2.i), nested_eqs)
     @test !any(eq -> isequal(eq, 0 ~ nested.pin.i), nested_eqs)
     nested_automatic = mtkcompile(
         nested_boundary; inputs = [nested.pin.i], outputs = [nested.pin.v]
     )
-    nested_explicit = mtkcompile(
-        nested_boundary; open_connectors = [nested.pin],
-        inputs = [nested.pin.i], outputs = [nested.pin.v]
+    nested_expected = mtkcompile(
+        nested_prepared; inputs = [nested.pin.i], outputs = [nested.pin.v]
     )
-    @test isequal(equations(nested_automatic), equations(nested_explicit))
-    @test isequal(observed(nested_automatic), observed(nested_explicit))
-    @test isequal(parameters(nested_automatic), parameters(nested_explicit))
-
+    @test isequal(equations(nested_automatic), equations(nested_expected))
+    @test isequal(observed(nested_automatic), observed(nested_expected))
     disturbance = mtkcompile(
         nested_boundary; disturbance_inputs = [nested.pin.i], outputs = [nested.pin.v]
     )
-    @test isequal(equations(disturbance), equations(nested_explicit))
-    @test isequal(observed(disturbance), observed(nested_explicit))
     disturbance_expected = mtkcompile(
-        nested_boundary; open_connectors = [nested.pin],
-        disturbance_inputs = [nested.pin.i], outputs = [nested.pin.v]
+        nested_prepared; disturbance_inputs = [nested.pin.i], outputs = [nested.pin.v]
     )
+    @test isequal(equations(disturbance), equations(disturbance_expected))
+    @test isequal(observed(disturbance), observed(disturbance_expected))
     @test isequal(parameters(disturbance), parameters(disturbance_expected))
 
+    struct BoundaryMetadata end
     @named homotopy_boundary = System(
         [port_1.v ~ ModelingToolkitBase.homotopy(2 * port_1.i, 3 * port_1.i)],
-        t; systems = [port_1]
+        t; systems = [port_1], metadata = [BoundaryMetadata => :before]
     )
-    struct BoundaryMetadata end
-    completed_boundary = SU.setmetadata(complete(homotopy_boundary), BoundaryMetadata, :boundary)
+    completed_boundary = SU.setmetadata(complete(homotopy_boundary), BoundaryMetadata, :after)
     flattened = mtkcompile(
-        completed_boundary; inputs = [port_1.i], outputs = [port_1.v],
-        homotopy = false
+        completed_boundary; inputs = [port_1.i], outputs = [port_1.v], homotopy = false
     )
     unflattened = mtkcompile(
-        homotopy_boundary; open_connectors = [port_1],
-        inputs = [port_1.i], outputs = [port_1.v], homotopy = false
+        homotopy_boundary; inputs = [port_1.i], outputs = [port_1.v], homotopy = false
     )
-    @test getmetadata(flattened, BoundaryMetadata, nothing) === :boundary
+    @test getmetadata(flattened, BoundaryMetadata, nothing) === :after
+    @test getmetadata(homotopy_boundary, BoundaryMetadata, nothing) === :before
     @test !ModelingToolkitBase.has_homotopy_in_equations(equations(flattened))
     @test !ModelingToolkitBase.has_homotopy_in_equations(observed(flattened))
     @test isequal(equations(flattened), equations(unflattened))
@@ -253,7 +258,9 @@ end
     @test mtkcompile(
         array_boundary; inputs = collect(array_port.i), outputs = [array_port.v]
     ) isa System
-
+    @test mtkcompile(
+        array_boundary; inputs = [array_port.v], outputs = [array_port.i[1]]
+    ) isa System
     @named ports[1:2] = Pin()
     @named ports_boundary = System(
         [ports[1].v ~ 2 * ports[1].i, ports[2].v ~ 0], t; systems = ports
@@ -274,8 +281,17 @@ end
     @test_throws "flow input on a stream connector" mtkcompile(
         stream_boundary; disturbance_inputs = [stream_port.f]
     )
-    @test_throws ArgumentError open_connectors(stream_boundary, [stream_port])
-    @test mtkcompile(boundary; outputs = [boundary.port_1.i]) isa System
+    @test_throws "flow output on a stream connector" mtkcompile(
+        stream_boundary; outputs = [stream_port.f]
+    )
+    # An output-only flow no longer receives the artificial zero of a closed connector.
+    @test_throws "Connector `port_1` was opened because its flow is an output" mtkcompile(
+        boundary; outputs = [boundary.port_1.i]
+    )
+    @named unbalanced_boundary = System(Equation[], t; systems = [port_1])
+    @test_throws "Connector `port_1` was opened because its flow is an output" mtkcompile(
+        unbalanced_boundary; inputs = [port_1.v], outputs = [port_1.i]
+    )
 end
 
 #using Plots

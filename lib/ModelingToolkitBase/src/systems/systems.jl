@@ -89,20 +89,18 @@ once — calling `mtkcompile` on an already-compiled system throws
 - `inputs`: Variables to treat as inputs. They are converted to parameters and are allowed
   to be unconnected, permitting models where `n_unknowns = n_equations - n_inputs`. Array
   variables must have known shape and be passed either whole or fully scalarized in sorted
-  order. Root connector subsystems (including connectors nested inside them) are
-  opened automatically when they own a flow variable in `inputs`, suppressing their
-  implicit zero-flow equations. A flow input on a stream connector throws an error.
-- `outputs`: Variables to treat as outputs of the compiled system.
+  order. If a flow variable of an unconnected connector is listed here, its owning
+  connector is treated as an open boundary and no singleton `0 ~ flow` equation is generated.
+- `outputs`: Variables to treat as outputs of the compiled system. If a connector flow is
+  listed here, its owning connector is treated as an open boundary without a singleton
+  `0 ~ flow` equation; potential outputs never open connectors. Flow inputs or outputs on
+  stream connectors throw an error.
 - `disturbance_inputs`: Inputs that represent disturbances. Like `inputs`, they are
-  converted to parameters and excluded from the equation/unknown balance check. Connector
-  flows listed here open their owning connector just like `inputs`.
+  converted to parameters and excluded from the equation/unknown balance check, and
+  connector flows listed here open their owning connector.
 - `fully_determined = true`: Whether to throw an error when the system is unbalanced, i.e.
   when the number of equations differs from the number of unknowns after `inputs` and
   `disturbance_inputs` have been removed. Passing `false` (or `nothing`) skips the check.
-- `open_connectors = ()`: Connector subsystems to leave open at the boundary.
-  Equivalent to applying [`open_connectors`](@ref) before compilation. This supplements
-  the connectors automatically opened by `inputs`, for example for boundary flow outputs
-  computed from the interior.
 - `additional_passes = ()`: A collection of functions applied to the system, in order,
   after the built-in compilation passes have run. Each takes and returns a system.
 - `split = true`: Whether the compiled system uses the split parameter representation,
@@ -152,7 +150,7 @@ observed(csys)  # [y(t) ~ 2x(t)]
 function mtkcompile(
         sys::System; additional_passes = (),
         inputs = SymbolicT[], outputs = SymbolicT[],
-        disturbance_inputs = SymbolicT[], open_connectors = (),
+        disturbance_inputs = SymbolicT[],
         split = true, homotopy = true, verbose = nothing,
         print_underconstrained_variables = nothing, kwargs...
     )
@@ -166,8 +164,7 @@ function mtkcompile(
     inputs = canonicalize_io(unwrap_vars(inputs), "input")
     outputs = canonicalize_io(unwrap_vars(outputs), "output")
     disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
-    sys = ModelingToolkitBase.open_connectors(sys, open_connectors)
-    sys = open_input_connectors(sys, union(inputs, disturbance_inputs))
+    sys, boundary_outputs, boundary_flows = _open_boundary_connectors(sys, union(inputs, disturbance_inputs), outputs)
     warn_unbalanced_connectors(sys, verbose)
     if !homotopy
         sys = strip_homotopy(sys)
@@ -177,11 +174,20 @@ function mtkcompile(
     # integrate with the reversible transformation API.
     sys = with_reversible_transformation(sys, UnhackSystemTransformation)
 
-    newsys = _mtkcompile(
-        sys;
-        inputs, outputs, disturbance_inputs, additional_passes, verbose,
-        kwargs...
-    )
+    newsys = try
+        if get(kwargs, :fully_determined, true) === true
+            _check_boundary_flow_outputs(sys, boundary_flows)
+        end
+        _mtkcompile(
+            sys;
+            inputs, outputs, disturbance_inputs, additional_passes, verbose,
+            kwargs...
+        )
+    catch err
+        newerr = _with_boundary_output_context(err, boundary_outputs)
+        newerr === err && rethrow()
+        rethrow(newerr)
+    end
     # Diagnostics that have no `verbose` keyword (passes, `remake`, ...) read this value
     # with `_system_verbosity`.
     newsys = _set_system_verbosity(newsys, verbose)
