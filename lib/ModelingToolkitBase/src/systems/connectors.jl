@@ -817,6 +817,13 @@ function open_input_connectors(sys, vars)
         check_connector(s, namespace_hierarchy(nameof(s)))
     end
     isempty(connector_paths) && return sys
+    if hierarchy !== sys
+        # Metadata added after completion belongs to the system being compiled.
+        for key in keys(get_metadata(sys))
+            key === MutableCacheKey && continue
+            hierarchy = setmetadata(hierarchy, key, getmetadata(sys, key, nothing))
+        end
+    end
     return open_connector_paths(hierarchy, connector_paths; flow_input = true)
 end
 

@@ -213,20 +213,27 @@ end
     )
     @test isequal(equations(disturbance), equations(nested_explicit))
     @test isequal(observed(disturbance), observed(nested_explicit))
-    @test isequal(parameters(disturbance), parameters(nested_explicit))
+    disturbance_expected = mtkcompile(
+        nested_boundary; open_connectors = [nested.pin],
+        disturbance_inputs = [nested.pin.i], outputs = [nested.pin.v]
+    )
+    @test isequal(parameters(disturbance), parameters(disturbance_expected))
 
     @named homotopy_boundary = System(
         [port_1.v ~ ModelingToolkitBase.homotopy(2 * port_1.i, 3 * port_1.i)],
         t; systems = [port_1]
     )
+    struct BoundaryMetadata end
+    completed_boundary = SU.setmetadata(complete(homotopy_boundary), BoundaryMetadata, :boundary)
     flattened = mtkcompile(
-        complete(homotopy_boundary); inputs = [port_1.i], outputs = [port_1.v],
+        completed_boundary; inputs = [port_1.i], outputs = [port_1.v],
         homotopy = false
     )
     unflattened = mtkcompile(
         homotopy_boundary; open_connectors = [port_1],
         inputs = [port_1.i], outputs = [port_1.v], homotopy = false
     )
+    @test getmetadata(flattened, BoundaryMetadata, nothing) === :boundary
     @test !ModelingToolkitBase.has_homotopy_in_equations(equations(flattened))
     @test !ModelingToolkitBase.has_homotopy_in_equations(observed(flattened))
     @test isequal(equations(flattened), equations(unflattened))
