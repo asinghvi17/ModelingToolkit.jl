@@ -1,4 +1,4 @@
-using ModelingToolkitBase, Test
+using ModelingToolkitBase, Test, SparseArrays
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 import ModelingToolkitBase as MTKB
 
@@ -195,4 +195,184 @@ end
     @test du == reference
     # an explicit plain Array type is still `vcat`ed
     @test count_helpers(build_rhs(sys, rhss; chunk_size = 1, output_type = Array)[1]) > 1
+end
+
+# The helper calls anywhere in `ex`.
+count_helpers_nested(ex) = ex isa Expr ? count(is_helper_call, ex.args) + sum(count_helpers_nested, ex.args; init = 0) : 0
+
+@testset "sparse Jacobian" begin
+    jac_exprs(; kwargs...) = MTKB.generate_jacobian(sys; sparse = true, expression = Val{true}, kwargs...)
+    oop_ref, iip_ref = jac_exprs(; chunk_size = 0)
+    @test count_helpers_nested(iip_ref) == 0
+    pattern = similar(MTKB.W_sparsity(sys), Float64)
+    Jref = copy(pattern)
+    fill!(nonzeros(Jref), NaN)
+    @test run_expr(iip_ref, Jref, u, p, 0.0) === Jref
+    @test !any(isnan, nonzeros(Jref))
+
+    oop, iip = jac_exprs(; chunk_size = 300)
+    @test count_helpers_nested(iip) > 1
+    J = copy(pattern)
+    fill!(nonzeros(J), NaN)
+    @test run_expr(iip, J, u, p, 0.0) === J
+    @test J == Jref
+    @test rowvals(J) == rowvals(Jref) && J.colptr == Jref.colptr
+    # The out-of-place function is not chunked.
+    @test oop == oop_ref
+    @test run_expr(oop, u, p, 0.0) == Jref
+
+    # A Jacobian of this size is not split automatically.
+    @test jac_exprs()[2] == iip_ref
+
+    # The check of the sparsity pattern of the output stays outside of the helpers.
+    checked = jac_exprs(; chunk_size = 300, checkbounds = true)[2]
+    @test count_helpers_nested(checked) > 1
+    J = copy(pattern)
+    @test run_expr(checked, J, u, p, 0.0) == Jref
+    @test_throws AssertionError run_expr(checked, sparse(ones(n, n)), u, p, 0.0)
+    @test_throws AssertionError run_expr(jac_exprs(; chunk_size = 0, checkbounds = true)[2], sparse(ones(n, n)), u, p, 0.0)
+
+    # Optimization rules of the caller are given the sparse matrix, so nothing is split.
+    @test count_helpers_nested(jac_exprs(; chunk_size = 300, optimize = Any[])[2]) == 0
+
+    # A system without an independent variable.
+    @variables y[1:n]
+    @parameters c
+    nlsys = mtkcompile(System([0 ~ c * y[i]^2 + y[mod1(i + 1, n)] - y[mod1(i + 7, n)] * y[i] for i in 1:n]; name = :nl))
+    nlp = MTKB.MTKParameters(nlsys, [c => 0.3])
+    nlref = MTKB.generate_jacobian(nlsys; sparse = true, expression = Val{true}, chunk_size = 0)
+    nlchunked = MTKB.generate_jacobian(nlsys; sparse = true, expression = Val{true}, chunk_size = 300)
+    @test count_helpers_nested(nlchunked[2]) > 1 && count_helpers_nested(nlref[2]) == 0
+    Jnl = run_expr(nlref[1], u, nlp)
+    Jnl2 = copy(Jnl)
+    fill!(nonzeros(Jnl2), NaN)
+    @test run_expr(nlchunked[2], Jnl2, u, nlp) === Jnl2
+    @test Jnl2 == Jnl
+
+    # Asked for only one of the two functions, nothing is split and the other one stays off.
+    for config in ((true, false), (false, true))
+        @test jac_exprs(; chunk_size = 300, iip_config = config) == jac_exprs(; chunk_size = 0, iip_config = config)
+    end
+
+    # A dense Jacobian is generated as before.
+    dense(; kwargs...) = MTKB.generate_jacobian(sys; expression = Val{true}, kwargs...)
+    @test dense(; chunk_size = 300) == dense(; chunk_size = 0)
+end
+
+@testset "scratch sharing in a sparse Jacobian" begin
+    @variables z(t)[1:4]
+    @parameters gain
+    shared = sin(sum(z[i] for i in 1:4))
+    model = mtkcompile(System([D(z[i]) ~ gain * z[i] * shared for i in 1:4], t; name = :scratch_shared))
+    parameter = only(parameters(model))
+    params = MTKB.MTKParameters(model, [parameter => 0.7])
+    state = [0.1, 0.3, 0.7, 1.1]
+    reference_expr = MTKB.generate_jacobian(
+        model; sparse = true, chunk_size = 2,
+        chunk_sharing = :recompute
+    )[2]
+    chunked = MTKB.generate_jacobian(model; sparse = true, chunk_size = 2, chunk_sharing = :scratch)[2]
+    @test chunked.args[1] === MTKB._ScratchJacobian
+    @test length(chunked.args[2].args[2].args) > 1
+    # The derivative's shared cosine appears in exactly one helper.
+    count_cos(x) = x isa Expr ? count_cos(x.args) : 0
+    count_cos(xs::Vector) = sum(count_cos, xs; init = 0)
+    count_cos(x::GlobalRef) = Int(x.name === :cos)
+    count_cos(x::typeof(cos)) = 1
+    @test count_cos(chunked.args[2].args[2]) == 1
+
+    # Generation and the first call occur in the same world, without eval.
+    function generate_and_call(model, out, state, params)
+        f = MTKB.generate_jacobian(
+            model; sparse = true, chunk_size = 2,
+            chunk_sharing = :scratch, expression = Val{false}
+        )[2]
+        f(out, state, params, 0.0)
+        return f
+    end
+    scratch_allocations(f, out, scratch, state, params) = @allocated f(out, scratch, state, params, 0.0)
+    bitwise_equal(a, b) = isbitstype(eltype(a)) ?
+        reinterpret(UInt8, a) == reinterpret(UInt8, b) : isequal(a, b)
+    bindings = names(MTKB; all = true, imported = true)
+    reference = MTKB.eval_or_rgf(reference_expr)
+    dualtype = typeof(MTKB.ForwardDiff.Dual(0.0, 1.0))
+    for T in (Float64, Float32, BigFloat, dualtype)
+        expected = similar(MTKB.W_sparsity(model), T)
+        actual = copy(expected)
+        reference(expected, state, params, 0.0)
+        f = generate_and_call(model, actual, state, params)
+        @test f isa MTKB._ScratchJacobian
+        @test length(f.f.helpers) > 1
+        @test bitwise_equal(nonzeros(actual), nonzeros(expected))
+        @test MTKB.scratch_length(f) == MTKB.scratch_length(f.f) > 0
+        # Intermediate arithmetic follows the Float64 inputs, independent of output type.
+        scratch = Vector{Float64}(undef, MTKB.scratch_length(f))
+        @test f(actual, scratch, state, params, 0.0) === actual
+        @test bitwise_equal(nonzeros(actual), nonzeros(expected))
+        if T === Float64
+            scratch_allocations(f, actual, scratch, state, params)
+            @test scratch_allocations(f, actual, scratch, state, params) == 0
+        end
+    end
+    dual_state = [MTKB.ForwardDiff.Dual(v, 1.0) for v in state]
+    dual_parameter = MTKB.ForwardDiff.Dual(0.7, 0.0)
+    for (u, value, T) in (
+            (dual_state, 0.7, dualtype),
+            (Float32.(state), 0.7, Float32), (state, dual_parameter, dualtype),
+        )
+        case_params = MTKB.MTKParameters(model, [parameter => value])
+        expected = similar(MTKB.W_sparsity(model), T)
+        actual = copy(expected)
+        reference(expected, u, case_params, 0.0)
+        f = generate_and_call(model, actual, u, case_params)
+        @test f isa MTKB._ScratchJacobian
+        @test length(f.f.helpers) > 1
+        @test bitwise_equal(nonzeros(actual), nonzeros(expected))
+        storage_type = @inferred MTKB._scratch_eltype(f.f, u, case_params, 0.0)
+        @test storage_type !== Any
+        @test (@inferred f(actual, u, case_params, 0.0)) === actual
+        scratch = Vector{storage_type}(undef, MTKB.scratch_length(f))
+        f(actual, scratch, u, case_params, 0.0)
+        @test bitwise_equal(nonzeros(actual), nonzeros(expected))
+        scratch_allocations(f, actual, scratch, u, case_params)
+        @test scratch_allocations(f, actual, scratch, u, case_params) == 0
+    end
+    oop, iip = MTKB.generate_jacobian(
+        model; sparse = true, chunk_size = 2,
+        chunk_sharing = :scratch, expression = Val{false}, iip_config = (false, true)
+    )
+    @test_throws MTKB.Symbolics.FunctionUnimplementedError oop(state, params, 0.0)
+    @test iip isa MTKB._ScratchJacobian
+    wrapped = (; nzval = zeros(nnz(MTKB.W_sparsity(model))))
+    wrapped_reference = (; nzval = similar(wrapped.nzval))
+    reference(wrapped_reference, state, params, 0.0)
+    @test iip(wrapped, state, params, 0.0) === wrapped
+    @test bitwise_equal(wrapped.nzval, wrapped_reference.nzval)
+    for (sparse, chunk_size) in (
+            (false, 0), (false, 2), (false, -1),
+            (true, 0), (true, 2), (true, -1),
+        )
+        @test_throws ArgumentError MTKB.generate_jacobian(
+            model;
+            sparse, chunk_size, chunk_sharing = :invalid
+        )
+    end
+    @test_throws ArgumentError MTKB.BuildFunctionWrapperOptions(; chunk_sharing = :invalid)
+    @test_throws ArgumentError MTKB.eval_or_rgf(
+        chunked; eval_expression = true,
+        compiler_options = MTKB.CompilerOptions(; optlevel = 0)
+    )
+    p = MTKB.reorder_parameters(model)
+    args = (MTKB.flat_unknowns(model), p..., t)
+    rhss = [eq.rhs for eq in equations(model)]
+    keyword_chunks = MTKB.build_function_wrapper(
+        model, rhss, args...;
+        u_arg = 1, chunk_size = 2, require_chunking = true
+    )
+    @test expect_chunked(keyword_chunks[2])
+    @test MTKB.build_function_wrapper(
+        model, rhss, args...;
+        u_arg = 1, chunk_size = typemax(Int), require_chunking = true
+    ) === nothing
+    @test names(MTKB; all = true, imported = true) == bindings
 end

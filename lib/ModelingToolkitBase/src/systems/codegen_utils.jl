@@ -361,11 +361,19 @@ Given a function expression `expr`, return a callable version of it.
   this is the cache and context module for the `RuntimeGeneratedFunction`.
 - `compiler_options`: A [`CompilerOptions`](@ref) controlling LLVM optimization level,
   compilation mode, and type inference for the generated function.
+  Non-default options are unsupported for scratch constructors when `eval_expression = true`.
 """
 function eval_or_rgf(
         expr::Expr; eval_expression = false, eval_module = @__MODULE__,
         compiler_options::CompilerOptions = CompilerOptions()
     )
+    if _is_scratch_constructor(expr)
+        if !eval_expression
+            return _compile_scratch_constructor(expr; eval_module, compiler_options)
+        elseif _has_options(compiler_options)
+            throw(ArgumentError("non-default compiler_options are unsupported for scratch constructors with eval_expression = true"))
+        end
+    end
     if _has_options(compiler_options)
         if _COMPILER_OPTIONS_SUPPORTED
             expr = _inject_compiler_options_meta(expr, compiler_options)
@@ -389,6 +397,35 @@ function eval_or_rgf(
 end
 
 eval_or_rgf(::Nothing; kws...) = nothing
+
+# Realize the generated constructor without eval: only function leaves become RGFs.
+# All other fields are literal constructor data, so this also works in the caller's world.
+function _compile_scratch_component(expr; eval_module, compiler_options)
+    expr isa Expr || return expr
+    if _is_scratch_constructor(expr)
+        return _compile_scratch_constructor(expr; eval_module, compiler_options)
+    elseif Meta.isexpr(expr, :tuple)
+        return Tuple(map(x -> _compile_scratch_component(x; eval_module, compiler_options), expr.args))
+    elseif Meta.isexpr(expr, :macrocall) && expr.args[1] == GlobalRef(Base, Symbol("@noinline"))
+        helper = deepcopy(expr.args[end])
+        insert!(helper.args[2].args, 1, Expr(:meta, :noinline))
+        return eval_or_rgf(helper; eval_module, compiler_options)
+    elseif Meta.isexpr(expr, :function) || Meta.isexpr(expr, :->)
+        return eval_or_rgf(expr; eval_module, compiler_options)
+    end
+    throw(ArgumentError("unsupported scratch constructor component: $(expr.head)"))
+end
+
+function _compile_scratch_constructor(expr; eval_module, compiler_options)
+    callee = expr.args[1]
+    constructor = if Meta.isexpr(callee, :curly)
+        Core.apply_type(_ScratchChunkedFunction, callee.args[2])
+    else
+        _ScratchJacobian
+    end
+    fields = map(x -> _compile_scratch_component(x; eval_module, compiler_options), expr.args[2:end])
+    return constructor(fields...)
+end
 
 function _inject_compiler_options_meta(expr::Expr, co::CompilerOptions)
     if expr.head === :function || expr.head === :->
@@ -791,6 +828,16 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   A chunked in-place function writes each helper's slice directly into `out`, so enabling this
   requires that `out` does not alias any input (an unchunked function happens to tolerate this
   only incidentally).
+- `chunk_sharing`: `:recompute` (default) recomputes shared work in each helper.
+  `:scratch` computes shared real scalar values once and passes them through scratch.
+  Scratch sharing pays off when the argument number types are uniform. With mixed
+  number types, union-typed helpers compile and run slower, so `:recompute` may be better.
+  The in-place callable also accepts `(out, scratch, args...)` to reuse storage; use
+  [`scratch_length`](@ref) for its required size. With `wrap_gfw = true`, call
+  `f.f_iip(out, scratch, args...)` directly: the extra scratch argument is not accepted
+  by `GeneratedFunctionWrapper` itself.
+- `require_chunking`: Return `nothing` instead of the functions if `chunk_size` does not lead
+  to a split. For callers that only want to generate `expr` in this form if it is chunked.
 - `codegen_function_options`: A [`Symbolics.CodegenFunctionOptions`](@ref) holding the
   code-generation options forwarded to `codegen_function`. `build_function_wrapper` reads
   `wrap_code` and `optimize` from it and writes the transformed values back (the composed
@@ -817,7 +864,14 @@ struct BuildFunctionWrapperOptions
     extra_assignments::Vector{Assignment}
     n_param_buffers::Union{Nothing, Int}
     chunk_size::Int
+    chunk_sharing::Symbol
+    require_chunking::Bool
     codegen::Symbolics.CodegenFunctionOptions
+end
+
+function _validate_chunk_sharing(chunk_sharing::Symbol)
+    chunk_sharing in (:recompute, :scratch) || throw(ArgumentError("invalid chunk_sharing: $chunk_sharing"))
+    return nothing
 end
 
 function BuildFunctionWrapperOptions(;
@@ -826,7 +880,7 @@ function BuildFunctionWrapperOptions(;
         histfn = DDE_HISTORY_FUN, histfn_symbolic = histfn,
         create_bindings = false, output_type = nothing, mkarray = nothing,
         wrap_mtkparameters = true, extra_assignments = Assignment[],
-        n_param_buffers = nothing, chunk_size::Integer = 0,
+        n_param_buffers = nothing, chunk_size::Integer = 0, chunk_sharing::Symbol = :recompute, require_chunking::Bool = false,
         codegen_function_options::Symbolics.CodegenFunctionOptions = Symbolics.CodegenFunctionOptions()
     )
     # The constructor only accepts valid `build_function_wrapper` options; there is no
@@ -835,11 +889,12 @@ function BuildFunctionWrapperOptions(;
     # `wrap_code`/`optimize` from it and writes the transformed values back before calling
     # `codegen_function`). The backwards-compatible keyword form of `build_function_wrapper`
     # is responsible for assembling that `CodegenFunctionOptions` from loose keywords.
+    _validate_chunk_sharing(chunk_sharing)
     return BuildFunctionWrapperOptions(
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
-        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size,
-        codegen_function_options
+        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size, chunk_sharing,
+        require_chunking, codegen_function_options
     )
 end
 
@@ -852,6 +907,8 @@ arguments (documented on `BuildFunctionWrapperOptions`) are bundled into a
 [`build_function_wrapper(sys, expr, args, opts::BuildFunctionWrapperOptions)`](@ref). This
 method exists only for backwards compatibility; new code should construct a
 `BuildFunctionWrapperOptions` and call that method directly.
+`chunk_size` and `require_chunking` are wrapper options and are forwarded to that
+constructor, rather than being collected into the Symbolics code-generation options.
 """
 Base.@nospecializeinfer function build_function_wrapper(
         sys::AbstractSystem, @nospecialize(expr), @nospecialize(args...); p_start = 2,
@@ -861,7 +918,9 @@ Base.@nospecializeinfer function build_function_wrapper(
         wrap_code = (identity, identity),
         create_bindings = false, @nospecialize(output_type::Union{Nothing, Type} = nothing), mkarray = nothing,
         wrap_mtkparameters = true, extra_assignments = Assignment[],
-        n_param_buffers::Int = -1, optimize = nothing, @nospecialize(kwargs...)
+        n_param_buffers::Int = -1, chunk_sharing::Symbol = :recompute,
+        chunk_size::Integer = 0, require_chunking::Bool = false,
+        optimize = nothing, @nospecialize(kwargs...)
     )
     # Thin, backwards-compatible keyword entry point: bundle the options into a single
     # `BuildFunctionWrapperOptions` (computing the `sys`-dependent defaults here, where
@@ -874,7 +933,8 @@ Base.@nospecializeinfer function build_function_wrapper(
     opts = BuildFunctionWrapperOptions(;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
-        wrap_mtkparameters, extra_assignments, n_param_buffers,
+        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_sharing,
+        chunk_size, require_chunking,
         codegen_function_options = Symbolics.CodegenFunctionOptions(; wrap_code, optimize, kwargs...)
     )
     return build_function_wrapper(sys, expr, collect(Any, args), opts)
@@ -965,7 +1025,7 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     for range in chunk_ranges
         helper_opts = setproperties(
             opts, (;
-                chunk_size = 0,
+                chunk_size = 0, require_chunking = false,
                 codegen = setproperties(
                     opts.codegen, (; outputidxs = collect(range), iip_config = helper_iip_config)
                 ),
@@ -982,7 +1042,7 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     else
         whole_opts = setproperties(
             opts, (;
-                chunk_size = 0,
+                chunk_size = 0, require_chunking = false,
                 codegen = setproperties(opts.codegen, (; iip_config = (true, false))),
             )
         )
@@ -1011,7 +1071,7 @@ Base.@nospecializeinfer function build_function_wrapper(
     (;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn_symbolic, create_bindings, output_type, mkarray, wrap_mtkparameters,
-        extra_assignments, n_param_buffers, chunk_size,
+        extra_assignments, n_param_buffers, chunk_size, chunk_sharing,
     ) = opts
     orig_args = args
     # Resolve the `sys`/`args`-dependent defaults (left as `nothing` when constructing the
@@ -1079,7 +1139,7 @@ Base.@nospecializeinfer function build_function_wrapper(
     # A very large function is split into helpers that each fill a slice of the output, decided
     # here from the reachable statements, before any of the work below is done on the whole
     # function. The chunked in-place function requires that `out` does not alias any input.
-    if chunk_size != 0 && opts.codegen.iip_config == (true, true) && !wrap_delays &&
+    if opts.chunk_sharing === :recompute && chunk_size != 0 && opts.codegen.iip_config == (true, true) && !wrap_delays &&
             !create_bindings && isempty(compress_args) && isempty(extra_assignments) &&
             pref === nothing &&
             all(==(identity), opts.codegen.wrap_code) && opts.codegen.outputidxs === nothing &&
@@ -1091,6 +1151,7 @@ Base.@nospecializeinfer function build_function_wrapper(
             chunked === nothing || return chunked
         end
     end
+    opts.require_chunking && opts.chunk_sharing === :recompute && return nothing
 
     # Subset the `IRStructure` so that optimization passes run on the minimal set of
     # expressions
@@ -1217,6 +1278,16 @@ Base.@nospecializeinfer function build_function_wrapper(
     # rest (`nanmath`, `checkbounds`, `iip_config`, ...), so `codegen_function` still sees a
     # single concrete `CodegenFunctionOptions` type and is compiled once.
     codegen_options = setproperties(opts.codegen, (; wrap_code, similarto, optimize))
+    if opts.chunk_sharing === :scratch && opts.chunk_size != 0 &&
+            !wrap_delays && !create_bindings && isempty(compress_args) &&
+            isempty(extra_assignments) && pref === nothing &&
+            all(==(identity), opts.codegen.wrap_code)
+        ir, expr = SU.Code.apply_optimization_rules(ir, Symbolics._recursive_unwrap(expr), optimize)
+        codegen_options = setproperties(codegen_options, (; optimize = nothing))
+        chunked = _build_scratch_chunked(ir, expr, args, codegen_options, opts.chunk_size)
+        chunked === nothing || return chunked
+    end
+    opts.require_chunking && return nothing
     return Symbolics.codegen_function(ir, expr, args, codegen_options)
 end
 
