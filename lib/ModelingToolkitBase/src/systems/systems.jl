@@ -90,11 +90,12 @@ once — calling `mtkcompile` on an already-compiled system throws
   to be unconnected, permitting models where `n_unknowns = n_equations - n_inputs`. Array
   variables must have known shape and be passed either whole or fully scalarized in sorted
   order. Root connector subsystems (including connectors nested inside them) are
-  automatically opened when any of their flow variables is an input, suppressing their
-  implicit zero-flow equations. Stream connectors cannot be opened.
+  opened automatically when they own a flow variable in `inputs`, suppressing their
+  implicit zero-flow equations. A flow input on a stream connector throws an error.
 - `outputs`: Variables to treat as outputs of the compiled system.
 - `disturbance_inputs`: Inputs that represent disturbances. Like `inputs`, they are
-  converted to parameters and excluded from the equation/unknown balance check.
+  converted to parameters and excluded from the equation/unknown balance check. Connector
+  flows listed here open their owning connector just like `inputs`.
 - `fully_determined = true`: Whether to throw an error when the system is unbalanced, i.e.
   when the number of equations differs from the number of unknowns after `inputs` and
   `disturbance_inputs` have been removed. Passing `false` (or `nothing`) skips the check.
@@ -161,7 +162,12 @@ function mtkcompile(
         :mtkcompile, :underconstrained_variables => InfoLevel
     )
     isscheduled(sys) && throw(RepeatedStructuralSimplificationError())
+    # Canonicalize types of arguments to prevent repeated compilation of inner methods.
+    inputs = canonicalize_io(unwrap_vars(inputs), "input")
+    outputs = canonicalize_io(unwrap_vars(outputs), "output")
+    disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
     sys = ModelingToolkitBase.open_connectors(sys, open_connectors)
+    sys = open_input_connectors(sys, union(inputs, disturbance_inputs))
     warn_unbalanced_connectors(sys, verbose)
     if !homotopy
         sys = strip_homotopy(sys)
@@ -171,11 +177,6 @@ function mtkcompile(
     # integrate with the reversible transformation API.
     sys = with_reversible_transformation(sys, UnhackSystemTransformation)
 
-    # Canonicalize types of arguments to prevent repeated compilation of inner methods
-    inputs = canonicalize_io(unwrap_vars(inputs), "input")
-    outputs = canonicalize_io(unwrap_vars(outputs), "output")
-    disturbance_inputs = canonicalize_io(unwrap_vars(disturbance_inputs), "disturbance input")
-    sys = open_input_connectors(sys, inputs)
     newsys = _mtkcompile(
         sys;
         inputs, outputs, disturbance_inputs, additional_passes, verbose,

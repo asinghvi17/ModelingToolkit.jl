@@ -734,8 +734,9 @@ elements of connector arrays. Apply this function before `complete` or
 `expand_connections`. Stream connectors are an error.
 
 [`mtkcompile`](@ref) automatically opens boundary connectors whose flow variables appear
-in `inputs`. Use this function explicitly for other boundary flows, such as outputs
-computed from the interior for co-simulation export.
+in `inputs` or `disturbance_inputs`. Only the connector owning the flow is opened.
+A flow input on a stream connector throws an error. Use this function explicitly for other
+boundary flows, such as outputs computed from the interior for co-simulation export.
 
 Only the root system's marker is used: a subsystem's marker is ignored when it is
 `compose`d into a parent. `extend` unions the open connector sets of both systems.
@@ -744,12 +745,20 @@ function open_connectors(sys::AbstractSystem, connectors)
     isempty(connectors) && return sys
     isempty(get_systems(sys)) &&
         throw(ArgumentError("open_connectors must be applied before `complete`/`expand_connections`"))
-    paths = copy(getmetadata(sys, OpenConnectors, Vector{Symbol}[])::Vector{Vector{Symbol}})
+    connector_paths = Vector{Symbol}[]
     for connector in connectors
         connector isa AbstractSystem ||
             throw(ArgumentError("open_connectors expects connector subsystems"))
         path = namespace_hierarchy(nameof(connector))
         does_namespacing(sys) && first(path) == nameof(sys) && popfirst!(path)
+        push!(connector_paths, path)
+    end
+    return open_connector_paths(sys, connector_paths)
+end
+
+function open_connector_paths(sys, connector_paths; flow_input = false)
+    paths = copy(getmetadata(sys, OpenConnectors, Vector{Symbol}[])::Vector{Vector{Symbol}})
+    for path in connector_paths
         isempty(path) && throw(ArgumentError("Expected a connector subsystem of sys"))
         target = sys
         for segment in path
@@ -761,7 +770,10 @@ function open_connectors(sys::AbstractSystem, connectors)
         end
         function check_streams(s)
             any(v -> get_connection_type(v) === Stream, unknowns(s)) &&
-                throw(ArgumentError("open_connectors does not support stream connectors"))
+                throw(ArgumentError(
+                    flow_input ? "flow input on a stream connector is not supported" :
+                        "open_connectors does not support stream connectors"
+                ))
             return foreach(check_streams, get_systems(s))
         end
         check_streams(target)
@@ -772,29 +784,26 @@ end
 
 function open_input_connectors(sys, vars)
     isempty(vars) && return sys
-    original_sys = sys
-    connectors = AbstractSystem[]
-    paths = getmetadata(sys, OpenConnectors, Vector{Symbol}[])::Vector{Vector{Symbol}}
-    if isempty(get_systems(sys)) && get_parent(sys) !== nothing
-        sys = get_parent(sys)
+    hierarchy = if isempty(get_systems(sys)) && get_parent(sys) !== nothing
+        get_parent(sys)
+    else
+        sys
     end
+    connector_paths = Vector{Symbol}[]
+    paths = getmetadata(hierarchy, OpenConnectors, Vector{Symbol}[])::Vector{Vector{Symbol}}
     function check_connector(s, namespace)
         is_domain_connector(s) && return
         isconnector(s) || return
-        for v in unknowns(s)
+        for v in get_unknowns(s)
             get_connection_type(v) === Flow || continue
             vertex = ConnectionVertex(namespace, v, false)
             is_open_connector_path(vertex.name, paths) && continue
-            flow = variable_from_vertex(sys, vertex)
+            flow = variable_from_vertex(hierarchy, vertex)
             for var in vars
                 base, _ = split_indexed_var(var)
                 flowbase, _ = split_indexed_var(flow)
-                if isequal(base, flowbase) || isequal(base, renamespace(sys, flowbase))
-                    connector = sys
-                    for segment in namespace
-                        connector = getproperty(connector, segment)
-                    end
-                    push!(connectors, connector)
+                if isequal(base, flowbase) || isequal(base, renamespace(hierarchy, flowbase))
+                    push!(connector_paths, namespace)
                     break
                 end
             end
@@ -804,11 +813,11 @@ function open_input_connectors(sys, vars)
         end
         return
     end
-    for s in get_systems(sys)
+    for s in get_systems(hierarchy)
         check_connector(s, namespace_hierarchy(nameof(s)))
     end
-    isempty(connectors) && return original_sys
-    return open_connectors(sys, unique(connectors))
+    isempty(connector_paths) && return sys
+    return open_connector_paths(hierarchy, connector_paths; flow_input = true)
 end
 
 """
