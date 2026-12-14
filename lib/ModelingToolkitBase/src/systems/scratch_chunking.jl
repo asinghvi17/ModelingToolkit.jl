@@ -1,11 +1,27 @@
 """
-    _ScratchChunkedFunction{N}(helpers, type_probe, scratch_length)
+    _ScratchChunkedFunction{N}(helpers, type_probe, scratch_length, skipped = Int[])
 
 In-place generated function with `N` input arguments and shared scalar scratch storage.
 Call as `f(out, args...)` to allocate scratch, or `f(out, scratch, args...)` to reuse it.
-The output, scratch, and inputs must not alias. Scratch must have at least
+The result equals that of the unchunked function for any arguments whose memory is
+reachable through their fields, even if the inputs, output and scratch share memory. If they
+provably do not (see `_chunk_inputs_disjoint`), the helpers write `out` and `scratch`
+directly; otherwise they write a staging buffer of the shape of `out` (of its type where
+possible) and fresh scratch (unless `f` allocated the scratch itself), and `out` is stored
+after every input has been read. An `out` that is not an `Array` or a `SubArray` of one
+always takes the staging path, as do inputs with `#undef` array elements or too large to
+walk within the budget of `_chunk_inputs_disjoint`. So does an `out` whose type does not
+prove that its positions are distinct elements, such as a view whose index vector repeats
+an element: the helpers write in the order of the helpers rather than of the outputs, so
+the staged positions are stored into `out` in output order, and the last of several
+positions that share an element wins, as in the unchunked function. Positions that no
+helper writes (zeros skipped by `skipzeros`) are left as they are. Global state, raw addresses held as integers or wrapped by
+`unsafe_wrap`, and separate `mmap` views of the same file are not covered. Scratch must have at least
 `scratch_length(f)` elements and the element type inferred from the inputs and generated
-computation, independently of `eltype(out)`. The inference-only `type_probe` is never called.
+computation, independently of `eltype(out)`. Caller scratch is used only if its type proves
+that its positions are distinct elements, as for `out` (an `Array`, or a view of one by
+integers and ranges); otherwise, as for a view whose index vector repeats an element, it is
+left untouched and the call allocates scratch of its own. The inference-only `type_probe` is never called.
 Homogeneous computations use their concrete scalar type. Mixed computations use a small
 union of isbits scalar types, or `Any` when inference cannot provide such a union. Values
 retain their exact types across helpers, including the signs of Dual partials.
@@ -17,12 +33,15 @@ struct _ScratchChunkedFunction{N, F, P}
     helpers::F
     type_probe::P
     scratch_length::Int
+    # The output positions, in increasing order, that no helper writes (zeros skipped by
+    # `skipzeros`).
+    skipped::Vector{Int}
 end
 
 function _ScratchChunkedFunction{N}(
-        helpers::F, type_probe::P, scratch_length::Int
+        helpers::F, type_probe::P, scratch_length::Int, skipped::Vector{Int} = Int[]
     ) where {N, F, P}
-    return _ScratchChunkedFunction{N, F, P}(helpers, type_probe, scratch_length)
+    return _ScratchChunkedFunction{N, F, P}(helpers, type_probe, scratch_length, skipped)
 end
 
 """
@@ -58,7 +77,7 @@ function _scratch_eltype(f::_ScratchChunkedFunction, args::Vararg{Any, N}) where
     return _scratch_storage_type(T)
 end
 
-@generated function _run_scratch_chunks(helpers::F, out, scratch, args...) where {F <: Tuple}
+@generated function _call_scratch_helpers(helpers::F, out, scratch, args...) where {F <: Tuple}
     body = Expr(:block)
     for i in 1:fieldcount(F)
         call = Expr(:call, Expr(:call, getfield, :helpers, i), :out, :scratch)
@@ -71,9 +90,83 @@ end
     return body
 end
 
+# Helpers write `out` and `scratch` before later helpers read the inputs. Like the recompute
+# chunks (`_call_chunks`), they write the caller's buffers directly only if the inputs
+# provably share no memory with them (`_chunk_inputs_disjoint`); otherwise they write fresh
+# buffers and `out` is stored at the end, after every input has been read. Scratch that the
+# callable allocated itself (`owned`) cannot alias anything, so it is neither checked nor
+# replaced.
+#
+# The helpers also group the writes by the helper that computes each value, which reorders
+# them. That is harmless only if the output positions are distinct elements, so the helpers
+# write `out` directly only if its type proves that (`_has_distinct_slots`): an `Array`, or a
+# view of one by integers and ranges. Another output, such as a view whose index vector
+# repeats an element, is staged (`_staging_buffer`), and the written positions are then
+# stored into `out` in increasing order (`_commit_outputs!`), so that, as in the unchunked
+# function, the last position that shares an element wins.
+function _run_scratch_chunks(
+        helpers::Tuple, out, scratch, owned::Bool, skipped::Vector{Int},
+        args::Vararg{Any, N}
+    ) where {N}
+    known = _has_storage_root(typeof(out))
+    disjoint = known && (
+        owned ? _chunk_inputs_disjoint((out,), args) :
+            _chunk_inputs_disjoint((out, scratch), args)
+    )
+    if disjoint && _has_distinct_slots(typeof(out))
+        _call_scratch_helpers(helpers, out, scratch, args...)
+    else
+        target = _staging_buffer(out)
+        fresh = owned || disjoint ? scratch : similar(scratch)
+        _call_scratch_helpers(helpers, target, fresh, args...)
+        _commit_outputs!(out, target, skipped)
+    end
+    return out
+end
+
+# Whether distinct indices of an output of this type are distinct elements.
+_has_distinct_slots(::Type{<:Array}) = true
+function _has_distinct_slots(::Type{<:SubArray{T, N, P, I}}) where {T, N, P, I}
+    return _has_distinct_slots(P) && all(_distinct_index_type, fieldtypes(I))
+end
+_has_distinct_slots(::Type) = false
+_distinct_index_type(::Type{<:Union{Integer, AbstractUnitRange, StepRange, Base.Slice}}) = true
+_distinct_index_type(::Type) = false
+
+# A buffer of the shape of `out` whose positions are distinct elements, for the helpers to
+# write instead of `out`. It is not initialized: only the positions the helpers write are
+# read back. A view is staged in a view of its type into a new compact parent if its index
+# types allow it (`_compact_view`), so the helpers are compiled for the type of `out`;
+# otherwise in a `Vector`.
+function _staging_buffer(out)
+    if out isa Array
+        return similar(out)
+    elseif out isa SubArray
+        y = _compact_view(out)
+        y isa typeof(out) && return y
+    end
+    return Vector{eltype(out)}(undef, length(out))
+end
+
+# Store the positions of `target` that the helpers wrote, all but the increasing positions
+# `skipped`, into `out` in increasing order. Positions that no helper wrote keep their
+# values in `out`, and stay undefined if they are.
+function _commit_outputs!(out, target, skipped::Vector{Int})
+    isempty(skipped) && return copyto!(out, target)
+    next = 1
+    for (k, (i, j)) in enumerate(zip(eachindex(out), eachindex(target)))
+        if next <= length(skipped) && skipped[next] == k
+            next += 1
+            continue
+        end
+        out[i] = target[j]
+    end
+    return out
+end
+
 function (f::_ScratchChunkedFunction{N})(out, args::Vararg{Any, N}) where {N}
     scratch = Vector{_scratch_eltype(f, args...)}(undef, scratch_length(f))
-    return _run_scratch_chunks(f.helpers, out, scratch, args...)
+    return _run_scratch_chunks(f.helpers, out, scratch, true, f.skipped, args...)
 end
 
 function (f::_ScratchChunkedFunction{N})(out, scratch, args::Vararg{Any, N}) where {N}
@@ -87,7 +180,14 @@ function (f::_ScratchChunkedFunction{N})(out, scratch, args::Vararg{Any, N}) whe
             "scratch element type must preserve the inferred computation types"
         )
     )
-    return _run_scratch_chunks(f.helpers, out, scratch, args...)
+    # Each scratch position holds a different value, so scratch whose type does not prove
+    # its positions are distinct elements, such as a view that repeats an index, is not
+    # written; the helpers use scratch of their own instead.
+    if !_has_distinct_slots(typeof(scratch))
+        own = Vector{eltype(scratch)}(undef, scratch_length(f))
+        return _run_scratch_chunks(f.helpers, out, own, true, f.skipped, args...)
+    end
+    return _run_scratch_chunks(f.helpers, out, scratch, false, f.skipped, args...)
 end
 
 const _SCRATCH_CHUNK_ARGUMENT = :__mtk_scratch
@@ -146,10 +246,19 @@ function _scratch_chunk_rewrites(opts)
     opts.nanmath && (rewrites[:nanmath] = true)
     rewrites[:sort_addmul] = opts.sort_addmul
     rewrites[:scalarize_single_element_regions] = opts.scalarize_single_element_regions
-    rewrites[SU.Code.FUSE_BROADCASTS_KEY] = opts.fuse_broadcasts
-    rewrites[SU.Code.FUSE_UNALIAS_KEY] = opts.fuse_unalias
-    rewrites[SU.Code.FUSE_OUTPUT_ELTYPE_KEY] = opts.fuse_output_eltype
-    rewrites[SU.Code.USE_LITERAL_POW_KEY] = opts.use_literal_pow
+    # Symbolics 7.47 does not yet expose fusion or literal-power options.
+    if hasproperty(opts, :fuse_broadcasts)
+        rewrites[SU.Code.FUSE_BROADCASTS_KEY] = opts.fuse_broadcasts
+    end
+    if hasproperty(opts, :fuse_unalias)
+        rewrites[SU.Code.FUSE_UNALIAS_KEY] = opts.fuse_unalias
+    end
+    if hasproperty(opts, :fuse_output_eltype)
+        rewrites[SU.Code.FUSE_OUTPUT_ELTYPE_KEY] = opts.fuse_output_eltype
+    end
+    if hasproperty(opts, :use_literal_pow)
+        rewrites[SU.Code.USE_LITERAL_POW_KEY] = opts.use_literal_pow
+    end
     return rewrites
 end
 
@@ -200,8 +309,9 @@ end
 Return ordinary out-of-place source and a constructor expression for an in-place
 `_ScratchChunkedFunction`, or `nothing` when chunking is inapplicable. Its two call
 signatures are `(out, args...)` and `(out, scratch, args...)`; the former allocates a
-vector whose element type is inferred from the inputs and computation. The caller must
-ensure that the output and scratch do not alias the inputs or each other.
+vector whose element type is inferred from the inputs and computation. Shared memory between
+inputs, output and scratch is handled by the callable (see `_ScratchChunkedFunction`).
+Explicit `outputidxs` are not supported and also lead to `nothing`.
 
 Only real, non-integer scalar intermediates cross helper boundaries through scratch.
 Other intermediates are recomputed, preserving integer indices, booleans, and objects.
@@ -217,6 +327,11 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
     # need allocator-aware codegen and are deliberately left to the ordinary path.
     expr isa Array || return nothing
     any(x -> x isa AbstractArray || x isa Tuple, expr) && return nothing
+    # Helpers group the writes by chunk, which reorders them. Explicit indices can address
+    # one element more than once, even when they differ (`1` and `CartesianIndex(1)`), so
+    # only the distinct storage-order destinations are supported. The sparse Jacobian
+    # adapter passes `nothing`.
+    codegen_options.outputidxs === nothing || return nothing
 
     # The caller optimizes the complete DAG before choosing helper boundaries.
     # Helpers consume the optimized indices directly, without rebuilding terms.
@@ -253,6 +368,13 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
             last_use[dep] = max(last_use[dep], consumer)
         end
     end
+    # A value that cannot be stored is recomputed in each later helper that uses it. As in
+    # automatic recompute chunking (`_chunk_ranges`), the function is left whole rather than
+    # evaluating a call of unknown cost again (`_is_opaque_call`).
+    automatic && any(
+        idx -> !storable[idx] && last_use[idx] > chunks[idx] && _is_opaque_call(ir[idx]),
+        order
+    ) && return nothing
     exports = [Int32[] for _ in 1:nchunks]
     export_slots = [Int[] for _ in 1:nchunks]
     slots = zeros(Int, length(ir))
@@ -267,11 +389,16 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
 
     outputs = [Int32[] for _ in 1:nchunks]
     output_indices = [Any[] for _ in 1:nchunks]
-    indices = codegen_options.outputidxs
-    indices === nothing && (indices = eachindex(expr))
-    length(indices) <= length(roots) || return nothing
-    for (i, output_index) in enumerate(indices)
-        codegen_options.skipzeros && _iszero(expr[i]) && continue
+    skipped = Int[]
+    # Writes are grouped by the helper that computes their root, which reorders them. The
+    # indices `eachindex(expr)` are distinct (explicit `outputidxs` were declined above); an
+    # output whose distinct indices may share an element is staged by the callable and
+    # stored in order (`_run_scratch_chunks`), which needs the positions no helper writes.
+    for (i, output_index) in enumerate(eachindex(expr))
+        if codegen_options.skipzeros && _iszero(expr[i])
+            push!(skipped, i)
+            continue
+        end
         root = roots[i]
         push!(outputs[chunks[root]], root)
         push!(output_indices[chunks[root]], output_index)
@@ -351,7 +478,7 @@ function _build_scratch_chunked(ir, expr, args, codegen_options, chunk_size)
         Symbolics.get_unimplemented_fn(length(args), "out-of-place")
     end
     constructor = Expr(:curly, GlobalRef(@__MODULE__, :_ScratchChunkedFunction), length(args))
-    iip = Expr(:call, constructor, helpers, type_probe, nslots)
+    iip = Expr(:call, constructor, helpers, type_probe, nslots, skipped)
     return oop, iip
 end
 
