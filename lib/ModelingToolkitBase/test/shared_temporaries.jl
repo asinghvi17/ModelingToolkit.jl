@@ -774,3 +774,37 @@ end
     @test Base.invokelatest(warmed_allocations,h,a,v) == 0
     @test a == [1.0 3.0; 2.0 4.0]
 end
+
+@testset "by-value array constructors take concrete arguments under AD" begin
+    # e.g. a static vector built from scalars, some of which are duals under AD
+    struct ValVec3{E} <: AbstractVector{E}
+        data::NTuple{3, E}
+    end
+    ValVec3(xs...) = ValVec3{promote_type(map(typeof, xs)...)}(promote(xs...))
+    Base.size(::ValVec3) = (3,)
+    Base.getindex(v::ValVec3, i::Int) = v.data[i]
+    fn = :(function (out, x, p)
+        local var"##cse#1" = sin(x)
+        local var"##cse#2" = cos(p)
+        local var"##cse#3" = x * p
+        local var"##cse#4" = $ValVec3(var"##cse#1", var"##cse#2", 0)
+        local var"##cse#5" = sin(var"##cse#3")
+        local var"##cse#6" = var"##cse#5" + var"##cse#2"
+        local var"##cse#7" = sum(var"##cse#4") + var"##cse#6"
+        out[1] = var"##cse#7" + $ValVec3(var"##cse#2", var"##cse#2", var"##cse#6")[3]
+        out
+    end)
+    types = Dict{Symbol, Any}(Symbol("##cse#", i) => Real for i in (1, 2, 3, 5, 6, 7))
+    types[Symbol("##cse#4")] = ValVec3
+    chunked = MTKB._shared_chunk_expr(fn, types, 1, Float64, false, true)
+    @test occursin("_chunk_ad_real", string(chunked))
+    reference = MTKB.eval_or_rgf(fn)
+    f = MTKB.eval_or_rgf(chunked)
+    for x in (0.3, ForwardDiff.Dual(0.3, (1.0, 2.0)))
+        out, expected = similar([x]), similar([x])
+        Base.invokelatest(reference, expected, x, 0.7)
+        Base.invokelatest(f, out, x, 0.7)
+        @test isequal(out, expected)
+        @test Base.invokelatest(warmed_allocations, f, out, x, 0.7) == 0
+    end
+end

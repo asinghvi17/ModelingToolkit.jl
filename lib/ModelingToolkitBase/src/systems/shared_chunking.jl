@@ -135,8 +135,18 @@ Base.@constprop :none @inline function _read_chunk_array(scratch::SharedChunkScr
     A = _chunk_array_type(scratch, T)
     return value::A
 end
+# `_chunk_isbits_storage_type` of a value's type, as a constant of the compiled code: the
+# recursive check is not folded by inference, and would otherwise run (and dispatch) per call.
+@generated _chunk_isbits_value(::V) where {V} = _chunk_isbits_storage_type(V)
 Base.@constprop :none @inline function _write_chunk_array!(scratch::SharedChunkScratch{D}, slot, value, ::Type{T}) where {D, T <: Array}
     A = _chunk_array_type(scratch, T)
+    # An isbits array value without pointers (e.g. a static array an optimization rule computed
+    # in place of the symbolic `Array`) owns no memory another statement could write, so a dense
+    # copy of it is the same value. The chunk that computed it keeps the original.
+    if value isa AbstractArray{<:Any, ndims(T)} && _chunk_isbits_value(value)
+        E = D !== Nothing && !(eltype(T) <: Integer) && eltype(value) === D ? D : eltype(A)
+        value = copyto!(Array{E, ndims(T)}(undef, size(value)), value)
+    end
     if !(value isa A || D !== Nothing && !(eltype(T) <: Integer) && value isa Array{D, ndims(T)})
         throw(ArgumentError("shared chunk array scratch requires a mutable dense Array with its configured scalar or invocation dual element type"))
     end
@@ -437,10 +447,31 @@ end
     return Array{E}(undef, sz...)
 end
 
+# A by-value array constructor (e.g. `SVector{3}(a, b, c)`) on values that under AD may each
+# be the invocation's dual or not. A call needs union splitting over every argument, beyond
+# inference's budget for three or more (a dynamic dispatch, which trimming rejects), and its
+# result would be a union that every later operation splits again. Under AD each real argument
+# is converted to the invocation's dual type, so the call and its result are concrete; the
+# values are unchanged (a converted value has zero partials). Without AD the arguments are as
+# they are. The arguments are bound in order first.
+function _chunk_constructor_call(call, scratch)
+    bindings = Expr(:block)
+    args = _chunk_bind_operands!(bindings, call.args[2:end], :c)
+    converted = (Expr(:call, _chunk_ad_real, scratch, arg) for arg in args)
+    return Expr(:let, bindings, Expr(:call, call.args[1], converted...))
+end
+@inline function _chunk_ad_real(::SharedChunkScratch{D}, x) where {D}
+    D === Nothing && return x
+    return x isa Real ? convert(D, x) : x
+end
+
 function _chunk_nary_call(rhs, scratch, protected)
     rhs isa Expr || return rhs
     rhs.head in (:quote, :function, :->) && return rhs
     copy = Expr(rhs.head, (_chunk_nary_call(a, scratch, protected) for a in rhs.args)...)
+    if Meta.isexpr(copy, :call) && length(copy.args) > 2 && _chunk_value_array_type(copy.args[1])
+        return _chunk_constructor_call(copy, scratch)
+    end
     Meta.isexpr(copy, :call) && length(copy.args) > 3 || return copy
     op = copy.args[1]
     if op === SU.Code.fill_arr! || op === GlobalRef(SU.Code, :fill_arr!)
@@ -480,9 +511,20 @@ function _chunk_nary_call(rhs, scratch, protected)
     return Expr(:let, bindings, Expr(:if, condition, folded, Expr(:call, op_var, args...)))
 end
 
+# Only the constructor rewrite, for a statement that is not an assignment to a local.
+function _chunk_constructor_calls(ex, scratch)
+    ex isa Expr || return ex
+    ex.head in (:quote, :function, :->) && return ex
+    copy = Expr(ex.head, (_chunk_constructor_calls(a, scratch) for a in ex.args)...)
+    if Meta.isexpr(copy, :call) && length(copy.args) > 2 && _chunk_value_array_type(copy.args[1])
+        return _chunk_constructor_call(copy, scratch)
+    end
+    return copy
+end
+
 function _chunk_nary_statement(stmt, scratch, protected)
     asg = _chunk_assignment(stmt)
-    asg === nothing && return stmt
+    asg === nothing && return _chunk_constructor_calls(stmt, scratch)
     assignment = Expr(:(=), asg.args[1], _chunk_nary_call(asg.args[2], scratch, protected))
     return Meta.isexpr(stmt, :local) ? Expr(:local, assignment) : assignment
 end
@@ -587,6 +629,8 @@ function _shared_chunk_expr(fn, types, target, real_type, suppress_bounds::Bool=
                 rhs.args[2] isa Symbol && get(counts, rhs.args[2], 0) <= 1 &&
                 get(types, rhs.args[2], Any) <: Array
             rematerialize[lhs] = rhs
+        elseif get(counts, lhs, 0) == 1 && _chunk_immutable_constructor_call(rhs, counts, types)
+            rematerialize[lhs] = _chunk_replace(rhs, rematerialize)
         end
     end
     filtered = [_chunk_replace(stmt, rematerialize) for stmt in filtered
@@ -717,6 +761,41 @@ end
 # Use the same Func / MakeArray / SetArray primitives and rewrite options as
 # Symbolics.codegen_function. Its documented CodegenState declaration hook supplies
 # symbolic types; no names, dependency trees or operations are reconstructed.
+# The Julia type a binding's value has at run time, as far as codegen knows it. A node's
+# symtype names the array type of the symbolic value, but an optimization rule may build that
+# value with another container's constructor, e.g. `SVector{3}(a, b, c)` for `[a, b, c]`. The
+# constructor is then the better bound: a dense `Array` slot cannot hold it. A non-concrete
+# bound gives an opaque binding, which the planner keeps within one chunk.
+function _chunk_binding_type(node)
+    T = SU.symtype(node)
+    SU.iscall(node) || return T
+    op = SU.operation(node)
+    return T <: AbstractArray && op isa Type && op <: AbstractArray && !(op <: Array) ? op : T
+end
+
+# A call of a non-`Array` array value type's constructor (e.g. `SVector{3}(a, b, c)`) on
+# scalar literals and single-assignment scalar bindings. Such a value has no dense Array slot,
+# but constructing it again is cheap and yields an equal value, so its uses construct it in
+# place and only the operands cross chunk boundaries. The type must hold its elements by value
+# (numbers or tuples): a wrapper of array storage (e.g. `SizedVector`, `Diagonal`) would give
+# each use its own storage, so a write through one use would be lost to the others.
+function _chunk_immutable_constructor_call(rhs, counts, types)
+    Meta.isexpr(rhs, :call) && _chunk_value_array_type(rhs.args[1]) || return false
+    return all(rhs.args[2:end]) do arg
+        arg isa Symbol ? get(counts, arg, 0) <= 1 && get(types, arg, Any) <: Number :
+            arg isa Number
+    end
+end
+# A non-`Array` array type that holds its elements by value (e.g. a static array).
+function _chunk_value_array_type(op)
+    op isa Type && op <: AbstractArray && !(op <: Array) || return false
+    T = Base.unwrap_unionall(op)
+    T isa DataType && !isabstracttype(T) && !ismutabletype(T) || return false
+    return all(_chunk_value_field_type, fieldtypes(T))
+end
+_chunk_value_field_type(F::TypeVar) = _chunk_value_field_type(F.ub)
+_chunk_value_field_type(F) = F isa Type && (F <: Number || F <: Tuple)
+
 function _shared_chunk_codegen(ir, expr, args, opts, target, real_type, strict::Bool=false)
     Code = SU.Code
     args = Symbolics.canonicalize_args(args, !opts.checkbounds)
@@ -735,7 +814,7 @@ function _shared_chunk_codegen(ir, expr, args, opts, target, real_type, strict::
         end
         types = Dict{Symbol, Any}()
         hook = function (cs, idx, lhs)
-            idx == -1 || (types[lhs] = SU.symtype(cs.ir[idx]))
+            idx == -1 || (types[lhs] = _chunk_binding_type(cs.ir[idx]))
             return lhs
         end
         rewrites = Dict{Any, Any}(

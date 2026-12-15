@@ -138,6 +138,100 @@ end
     @test reduce(vcat, collect.(plan.ranges)) == eachindex(statements)
 end
 
+@testset "array values of a non-Array type cross chunks as constructions or dense copies" begin
+    # e.g. a rule that builds `[a, b]` as a static vector: the node's symtype is still a
+    # `Vector`, but no dense Array slot can hold the value
+    struct TinyVec{N, E} <: AbstractVector{E}
+        data::NTuple{N, E}
+    end
+    TinyVec{N}(xs...) where {N} = TinyVec{N, promote_type(map(typeof, xs)...)}(promote(xs...))
+    Base.size(::TinyVec{N}) where {N} = (N,)
+    Base.getindex(v::TinyVec, i::Int) = v.data[i]
+    @variables a b
+    SU = MTKB.SymbolicUtils
+    T = MTKB.Symbolics.VartypeT
+    literal = SU.Term{T}(SU.array_literal, Any[Vector, a, b]; type = Vector{Real}, shape = [1:2])
+    built = SU.Term{T}(TinyVec{2}, Any[a, b]; type = Vector{Real}, shape = [1:2])
+    @test MTKB._chunk_binding_type(literal) == Vector{Real}
+    @test MTKB._chunk_binding_type(built) == TinyVec{2}
+    @test MTKB._chunk_binding_type(SU.unwrap(a)) == Real
+    statements = Any[:(v = f(x)), :(y = sin(x)), :(z = y + x), :(out[1] = v[1] + z), :out]
+    for (V, range) in ((Vector{Real}, 1:1), (TinyVec{2}, 1:4))
+        plan = MTKB._shared_chunk_plan(statements, Dict(:v => V, :y => Real, :z => Real), 1)
+        @test first(plan.ranges) == range
+        @test !haskey(plan.slots, :v) || first(plan.slots[:v]) === :array
+    end
+    # A computed isbits array value in a dense array slot is stored as a dense copy.
+    data = (real=zeros(0), partials=zeros(15, 0), dual=Bool[], int=Int[], bool=Bool[],
+        arrays=Vector{Any}(undef, 2), objects=())
+    scratch = MTKB.SharedChunkScratch{Nothing, typeof(data)}(data)
+    MTKB._write_chunk_array!(scratch, 1, TinyVec{2}(1.0, 2.0), Vector{Real})
+    MTKB._write_chunk_array!(scratch, 2, TinyVec{2}(1, 2), Vector{Int})
+    @test MTKB._read_chunk_array(scratch, 1, Vector{Real}) == [1.0, 2.0]
+    @test MTKB._read_chunk_array(scratch, 2, Vector{Int}) == [1, 2]
+    @test_throws ArgumentError MTKB._write_chunk_array!(scratch, 1, view(zeros(2), :), Vector{Real})
+    # an isbits array that points to memory is not copied
+    struct PtrVec <: AbstractVector{Float64}
+        p::Ptr{Float64}
+    end
+    Base.size(::PtrVec) = (1,)
+    Base.getindex(v::PtrVec, i::Int) = unsafe_load(v.p, i)
+    @test_throws ArgumentError MTKB._write_chunk_array!(scratch, 1, PtrVec(C_NULL), Vector{Real})
+    # the check is a constant of the compiled code, not a recursive call per write
+    for (V, isvalue) in ((TinyVec{2, Float64}, true), (PtrVec, false), (Vector{Float64}, false))
+        typed = only(Base.code_typed(MTKB._chunk_isbits_value, (V,)))
+        @test typed.first.code[end] == Core.ReturnNode(isvalue)
+    end
+    # under AD, a dual value is copied with the invocation's dual element type
+    FD = MTKB.ForwardDiff
+    Dl = FD.Dual{Nothing, Float64, 1}
+    dual_scratch = MTKB.SharedChunkScratch{Dl, typeof(data)}(data)
+    duals = TinyVec{2}(FD.Dual{Nothing}(1.0, 1.0), FD.Dual{Nothing}(2.0, 0.0))
+    MTKB._write_chunk_array!(dual_scratch, 1, duals, Vector{Real})
+    @test MTKB._read_chunk_array(dual_scratch, 1, Vector{Real}) isa Vector{Dl}
+    @test MTKB._read_chunk_array(dual_scratch, 1, Vector{Real}) == [duals[1], duals[2]]
+    MTKB._write_chunk_array!(dual_scratch, 2, TinyVec{2}(1.0, 2.0), Vector{Real})
+    @test MTKB._read_chunk_array(dual_scratch, 2, Vector{Real}) isa Vector{Float64}
+    # A strictly chunked function constructs such a value again where it is used, so the
+    # chunks stay bounded and only the scalar operands cross between them. A value computed
+    # from it crosses as a dense copy.
+    twice(v::TinyVec{2}) = TinyVec{2}(2v[1], 2v[2])
+    # a value wrapper of array storage: each construction would own separate storage
+    struct WrapVec{V <: AbstractVector{Float64}} <: AbstractVector{Float64}
+        v::V
+    end
+    counts = Dict(:c1 => 1, :c2 => 2, :w => 1)
+    scalars = Dict{Symbol, Any}(:c1 => Real, :c2 => Real, :w => Vector{Real})
+    @test MTKB._chunk_immutable_constructor_call(:($(TinyVec{2})(c1, 3)), counts, scalars)
+    @test !MTKB._chunk_immutable_constructor_call(:($(TinyVec{2})(c2, 3)), counts, scalars)
+    @test !MTKB._chunk_immutable_constructor_call(:($(TinyVec{2})(f(c1), 3)), counts, scalars)
+    @test !MTKB._chunk_immutable_constructor_call(:($(TinyVec{2})(w, 3)), counts, scalars)
+    @test !MTKB._chunk_immutable_constructor_call(:($(TinyVec{2})(c3, 3)), counts, scalars)
+    @test !MTKB._chunk_immutable_constructor_call(:($(Vector{Float64})(undef, 2)), counts, scalars)
+    @test !MTKB._chunk_immutable_constructor_call(:($(WrapVec)(c1)), counts, scalars)
+    @test !MTKB._chunk_immutable_constructor_call(:($(AbstractVector{Float64})(c1)), counts, scalars)
+    fn = :(function (out, x)
+        local var"##cse#1" = x[1] * 2
+        local var"##cse#2" = $(TinyVec{2})(var"##cse#1", 3)
+        local var"##cse#3" = sin(x[2])
+        local var"##cse#4" = var"##cse#3" + 1
+        local var"##cse#6" = $twice(var"##cse#2")
+        local var"##cse#5" = var"##cse#4" * var"##cse#3"
+        out[1] = var"##cse#2"[1] + var"##cse#2"[2] * var"##cse#5" + var"##cse#6"[2]
+        out
+    end)
+    types = Dict{Symbol, Any}(Symbol("##cse#", i) => Real for i in (1, 3, 4, 5))
+    types[Symbol("##cse#2")] = TinyVec{2}
+    types[Symbol("##cse#6")] = Vector{Real}
+    chunked = MTKB._shared_chunk_expr(fn, types, 1, Float64, false, true)
+    @test count_helpers(chunked) > 2
+    @test !occursin("##cse#2", string(chunked))
+    @test occursin("_write_chunk_array!", string(chunked))
+    x = [0.3, 0.7]
+    f = eval(chunked)
+    @test Base.invokelatest(f, zeros(1), x) == run_expr(fn, zeros(1), x)
+end
+
 @testset "non-Array output types are not chunked" begin
     # a minimal labelled-vector type whose `vcat` would not reproduce the requested output
     struct LabelledVec <: AbstractVector{Float64}
