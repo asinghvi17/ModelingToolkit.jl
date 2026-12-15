@@ -808,3 +808,93 @@ end
         @test Base.invokelatest(warmed_allocations, f, out, x, 0.7) == 0
     end
 end
+
+@testset "by-value array constructors keep integer and Bool arguments under AD" begin
+    # e.g. an `SVector{2, Bool}` of flags and a pair of indices: under AD only the arguments whose
+    # codegen symtype is not an integer become duals; these constructors take none.
+    struct FlagPair{E} <: AbstractVector{E}
+        data::NTuple{2, E}
+    end
+    FlagPair(a::Bool, b::Bool) = FlagPair{Bool}((a, b))
+    Base.size(::FlagPair) = (2,)
+    Base.getindex(v::FlagPair, i::Int) = v.data[i]
+    struct IndexPair{E} <: AbstractVector{E}
+        data::NTuple{2, E}
+    end
+    IndexPair(i::Int, j::Int) = IndexPair{Int}((i, j))
+    Base.size(::IndexPair) = (2,)
+    Base.getindex(v::IndexPair, i::Int) = v.data[i]
+    struct RealVec4{E} <: AbstractVector{E}
+        data::NTuple{4, E}
+    end
+    RealVec4(xs...) = RealVec4{promote_type(map(typeof, xs)...)}(promote(xs...))
+    Base.size(::RealVec4) = (4,)
+    Base.getindex(v::RealVec4, i::Int) = v.data[i]
+    fn = :(function (out, x, p, n)
+        local var"##cse#1" = x > p
+        local var"##cse#2" = $FlagPair(var"##cse#1", true)
+        local var"##cse#3" = ifelse(var"##cse#2"[1], sin(x) * p, -(sin(x) * p))
+        local var"##cse#4" = $IndexPair(n, 2)
+        local var"##cse#5" = var"##cse#3" * sum(var"##cse#4")
+        local var"##cse#6" = $ValVec3(var"##cse#5", p, n)
+        out[1] = sum(var"##cse#6")
+        out
+    end)
+    # `n` is an integer argument: its symtype keeps it out of the dual conversion.
+    types = Dict{Symbol, Any}(:n => Int, Symbol("##cse#1") => Bool, Symbol("##cse#2") => FlagPair,
+        Symbol("##cse#3") => Real, Symbol("##cse#4") => IndexPair, Symbol("##cse#5") => Real,
+        Symbol("##cse#6") => ValVec3)
+    # Chunked, but not strictly: a constructor binding stays within the chunk of its use.
+    chunked = MTKB._shared_chunk_expr(fn, types, 1, Float64, false, false)
+    @test occursin("_chunk_ad_real", string(chunked))
+    reference = MTKB.eval_or_rgf(fn)
+    f = MTKB.eval_or_rgf(chunked)
+    for x in (0.3, 0.9, ForwardDiff.Dual(0.3, (1.0, 2.0)), ForwardDiff.Dual(0.9, (1.0, 2.0)))
+        out, expected = similar([x]), similar([x])
+        Base.invokelatest(reference, expected, x, 0.7, 3)
+        Base.invokelatest(f, out, x, 0.7, 3)
+        @test isequal(out, expected)
+        @test Base.invokelatest(warmed_allocations, f, out, x, 0.7, 3) == 0
+    end
+
+    # The constructor's operands as written: an integer-symtype argument and integer literals are
+    # passed as they are, every other operand through `_chunk_ad_real`.
+    scratch = MTKB.SharedChunkScratch{ForwardDiff.Dual{Nothing, Float64, 2}, Nothing}(nothing)
+    call = MTKB._chunk_nary_call(:($IndexPair(n, 2)), :s, Dict(), Dict{Symbol, Any}(:n => Int))
+    @test !occursin("_chunk_ad_real", string(call))
+    call = MTKB._chunk_nary_call(:($ValVec3(y, 2, n)), :s, Dict(), Dict{Symbol, Any}(:n => Int, :y => Real))
+    @test count("_chunk_ad_real", string(call)) == 1
+    # A real operand is converted by its symtype, also when it holds an `Int` at run time: each
+    # `ifelse` below is an `Int` on one branch and a dual on the other. Left as `Union{Int, Dual}`,
+    # four of them would exceed union splitting (a dynamic dispatch, which allocates and which
+    # trimming rejects); converted, the call is concrete.
+    fn4 = :(function (out, x, p)
+        local var"##cse#1" = x > p
+        local var"##cse#2" = sin(x) * p
+        local var"##cse#3" = cos(x) * p
+        local var"##cse#4" = $RealVec4(ifelse(var"##cse#1", 0, var"##cse#2"), ifelse(var"##cse#1", 1, var"##cse#3"),
+            ifelse(var"##cse#1", 2, var"##cse#2" * p), ifelse(var"##cse#1", 3, var"##cse#3" * p))
+        local var"##cse#5" = sum(var"##cse#4") * p
+        out[1] = var"##cse#5" + var"##cse#2"
+        out
+    end)
+    types4 = Dict{Symbol, Any}(Symbol("##cse#1") => Bool, Symbol("##cse#2") => Real, Symbol("##cse#3") => Real,
+        Symbol("##cse#4") => RealVec4, Symbol("##cse#5") => Real)
+    chunked4 = MTKB._shared_chunk_expr(fn4, types4, 1, Float64, false, false)
+    @test count("_chunk_ad_real", string(chunked4)) == 4
+    reference4 = MTKB.eval_or_rgf(fn4)
+    f4 = MTKB.eval_or_rgf(chunked4)
+    for x in (ForwardDiff.Dual(0.3, (1.0, 2.0)), ForwardDiff.Dual(0.9, (1.0, 2.0)))
+        out, expected = similar([x]), similar([x])
+        Base.invokelatest(reference4, expected, x, 0.7)
+        Base.invokelatest(f4, out, x, 0.7)
+        @test isequal(out, expected)
+        @test Base.invokelatest(warmed_allocations, f4, out, x, 0.7) == 0
+    end
+
+    D2 = ForwardDiff.Dual{Nothing, Float64, 2}
+    @test MTKB._chunk_ad_real(scratch, 3) === D2(3)
+    @test MTKB._chunk_ad_real(scratch, 0.5) === D2(0.5)
+    @test MTKB._chunk_ad_real(scratch, ForwardDiff.Dual{Nothing}(0.5, 1.0, 2.0)) === ForwardDiff.Dual{Nothing}(0.5, 1.0, 2.0)
+    @test MTKB._chunk_ad_real(MTKB.SharedChunkScratch{Nothing, Nothing}(nothing), 3) === 3
+end

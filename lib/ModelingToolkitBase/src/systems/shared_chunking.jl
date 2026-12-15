@@ -452,25 +452,42 @@ end
 # inference's budget for three or more (a dynamic dispatch, which trimming rejects), and its
 # result would be a union that every later operation splits again. Under AD each real argument
 # is converted to the invocation's dual type, so the call and its result are concrete; the
-# values are unchanged (a converted value has zero partials). Without AD the arguments are as
-# they are. The arguments are bound in order first.
-function _chunk_constructor_call(call, scratch)
+# values are unchanged (a converted value has zero partials). Which arguments are real is
+# decided by their codegen symtype (`types`), not by their runtime type: an argument whose
+# symtype is an `Integer` (`Bool` included), or an integer literal, is never a dual and stays as
+# it is, so a constructor of `Int`s or `Bool`s (`SVector{2, Bool}`, an index pair) takes no dual.
+# Every other argument is converted, also when it holds an `Int` at run time (a real `ifelse`
+# with an integer branch), so it is the dual type on every path rather than `Union{Int, Dual}`.
+# Without AD the arguments are as they are. The arguments are bound in order first.
+function _chunk_constructor_call(call, scratch, types)
     bindings = Expr(:block)
-    args = _chunk_bind_operands!(bindings, call.args[2:end], :c)
-    converted = (Expr(:call, _chunk_ad_real, scratch, arg) for arg in args)
+    originals = call.args[2:end]
+    args = _chunk_bind_operands!(bindings, originals, :c)
+    converted = map(originals, args) do original, arg
+        _chunk_integer_operand(original, types) ? arg : Expr(:call, _chunk_ad_real, scratch, arg)
+    end
     return Expr(:let, bindings, Expr(:call, call.args[1], converted...))
+end
+# Whether a constructor operand is an integer by its codegen symtype: an integer literal, or a
+# local or argument whose symtype is an `Integer`.
+function _chunk_integer_operand(x, types)
+    x isa Integer && return true
+    x isa Symbol || return false
+    T = get(types, x, Any)
+    return T isa Type && T !== Union{} && T <: Integer
 end
 @inline function _chunk_ad_real(::SharedChunkScratch{D}, x) where {D}
     D === Nothing && return x
     return x isa Real ? convert(D, x) : x
 end
 
-function _chunk_nary_call(rhs, scratch, protected)
+# `types` are the codegen symtypes of the locals and arguments (none known by default).
+function _chunk_nary_call(rhs, scratch, protected, types = Dict{Symbol, Any}())
     rhs isa Expr || return rhs
     rhs.head in (:quote, :function, :->) && return rhs
-    copy = Expr(rhs.head, (_chunk_nary_call(a, scratch, protected) for a in rhs.args)...)
+    copy = Expr(rhs.head, (_chunk_nary_call(a, scratch, protected, types) for a in rhs.args)...)
     if Meta.isexpr(copy, :call) && length(copy.args) > 2 && _chunk_value_array_type(copy.args[1])
-        return _chunk_constructor_call(copy, scratch)
+        return _chunk_constructor_call(copy, scratch, types)
     end
     Meta.isexpr(copy, :call) && length(copy.args) > 3 || return copy
     op = copy.args[1]
@@ -512,20 +529,20 @@ function _chunk_nary_call(rhs, scratch, protected)
 end
 
 # Only the constructor rewrite, for a statement that is not an assignment to a local.
-function _chunk_constructor_calls(ex, scratch)
+function _chunk_constructor_calls(ex, scratch, types)
     ex isa Expr || return ex
     ex.head in (:quote, :function, :->) && return ex
-    copy = Expr(ex.head, (_chunk_constructor_calls(a, scratch) for a in ex.args)...)
+    copy = Expr(ex.head, (_chunk_constructor_calls(a, scratch, types) for a in ex.args)...)
     if Meta.isexpr(copy, :call) && length(copy.args) > 2 && _chunk_value_array_type(copy.args[1])
-        return _chunk_constructor_call(copy, scratch)
+        return _chunk_constructor_call(copy, scratch, types)
     end
     return copy
 end
 
-function _chunk_nary_statement(stmt, scratch, protected)
+function _chunk_nary_statement(stmt, scratch, protected, types = Dict{Symbol, Any}())
     asg = _chunk_assignment(stmt)
-    asg === nothing && return _chunk_constructor_calls(stmt, scratch)
-    assignment = Expr(:(=), asg.args[1], _chunk_nary_call(asg.args[2], scratch, protected))
+    asg === nothing && return _chunk_constructor_calls(stmt, scratch, types)
+    assignment = Expr(:(=), asg.args[1], _chunk_nary_call(asg.args[2], scratch, protected, types))
     return Meta.isexpr(stmt, :local) ? Expr(:local, assignment) : assignment
 end
 
@@ -721,7 +738,7 @@ function _shared_chunk_expr(fn, types, target, real_type, suppress_bounds::Bool=
             push!(body.args, sym in helper_signature.args ? assignment : Expr(:local, assignment))
         end
         for i in range
-            stmt = _chunk_nary_statement(filtered[i], scratch, plan.slots)
+            stmt = _chunk_nary_statement(filtered[i], scratch, plan.slots, types)
             push!(body.args, stmt)
             asg = _chunk_assignment(stmt)
             if asg !== nothing && haskey(plan.slots, asg.args[1])
