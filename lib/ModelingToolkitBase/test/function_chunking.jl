@@ -525,3 +525,27 @@ end
         @test sol1[yr[1]] == sol0[yr[1]]
     end
 end
+
+@testset "keyword entry points take chunk_size = nothing" begin
+    # `nothing` (what `SciMLFunctionOptions` passes when unset) keeps each generator's default
+    f0 = MTKB.generate_rhs(sys; expression = Val{false})
+    fn = MTKB.generate_rhs(sys; expression = Val{false}, chunk_size = nothing)
+    u = collect(range(-0.5, 0.5; length = n))
+    p = MTKB.MTKParameters(sys, [only(parameters(sys)) => 0.7])
+    @test fn[1](u, p, 0.0) == f0[1](u, p, 0.0)
+    @test !(MTKB.generate_jacobian(sys; expression = Val{false}, chunk_size = nothing)[2] isa
+            MTKB.SharedChunkFunction)
+    @test MTKB.generate_tgrad(sys; expression = Val{false}, chunk_size = nothing) isa Tuple
+    obs = MTKB.build_explicit_observed_function(sys, unknowns(sys); chunk_size = nothing)
+    @test obs(u, p, 0.0) == u
+    # `require_chunking` alone uses the default threshold, which this function is below: whole
+    req = MTKB.generate_rhs(sys; expression = Val{false}, chunk_size = nothing,
+        require_chunking = true, similarto = Array)
+    @test !(req[2] isa MTKB.SharedChunkFunction)
+    @test req[1](u, p, 0.0) == f0[1](u, p, 0.0)
+    # with a chunk size, the keyword entry point chunks
+    req = MTKB.generate_rhs(sys; expression = Val{false}, chunk_size = 50,
+        require_chunking = true, similarto = Array)
+    @test req[2] isa MTKB.SharedChunkFunction
+    @test req[1](u, p, 0.0) == f0[1](u, p, 0.0)
+end

@@ -13,16 +13,16 @@ function generate_rhs(
         eval_expression = false, eval_module = @__MODULE__,
         compiler_options::CompilerOptions = CompilerOptions(),
         implicit_dae = false, scalar = false, override_discrete = false,
-        cachesyms = nothing, extra_args::Tuple = (), chunk_size::Integer = -1, chunk_eltype = Float64, require_chunking::Bool = false, kwargs...
+        cachesyms = nothing, extra_args::Tuple = (), chunk_size::Union{Nothing, Integer} = nothing, chunk_eltype = Float64, require_chunking::Bool = false, kwargs...
     )
     return generate_rhs(
         sys,
         GeneratedFunctionOptions(;
             expression, wrap_gfw, eval_expression, eval_module,
-            compiler_options,
+            compiler_options, chunk_size, chunk_eltype, require_chunking,
             codegen_function_options = Symbolics.CodegenFunctionOptions(; kwargs...)
         );
-        implicit_dae, scalar, override_discrete, cachesyms, extra_args, chunk_size, chunk_eltype, require_chunking
+        implicit_dae, scalar, override_discrete, cachesyms, extra_args
     )
 end
 
@@ -43,16 +43,16 @@ function generate_jacobian(
         sys::System; expression = Val{true}, wrap_gfw = Val{false},
         eval_expression = false, eval_module = @__MODULE__,
         compiler_options::CompilerOptions = CompilerOptions(),
-        simplify = false, sparse = false, chunk_size::Integer = 0, chunk_eltype = Float64, require_chunking::Bool = false, kwargs...
+        simplify = false, sparse = false, chunk_size::Union{Nothing, Integer} = nothing, chunk_eltype = Float64, require_chunking::Bool = false, kwargs...
     )
     return generate_jacobian(
         sys,
         GeneratedFunctionOptions(;
             expression, wrap_gfw, eval_expression, eval_module,
-            compiler_options,
+            compiler_options, chunk_size, chunk_eltype, require_chunking,
             codegen_function_options = Symbolics.CodegenFunctionOptions(; kwargs...)
         );
-        simplify, sparse, chunk_size, chunk_eltype, require_chunking
+        simplify, sparse
     )
 end
 
@@ -60,16 +60,16 @@ function generate_tgrad(
         sys::System; expression = Val{true}, wrap_gfw = Val{false},
         eval_expression = false, eval_module = @__MODULE__,
         compiler_options::CompilerOptions = CompilerOptions(),
-        simplify = false, chunk_size::Integer = 0, chunk_eltype = Float64, require_chunking::Bool = false, kwargs...
+        simplify = false, chunk_size::Union{Nothing, Integer} = nothing, chunk_eltype = Float64, require_chunking::Bool = false, kwargs...
     )
     return generate_tgrad(
         sys,
         GeneratedFunctionOptions(;
             expression, wrap_gfw, eval_expression, eval_module,
-            compiler_options,
+            compiler_options, chunk_size, chunk_eltype, require_chunking,
             codegen_function_options = Symbolics.CodegenFunctionOptions(; kwargs...)
         );
-        simplify, chunk_size, chunk_eltype, require_chunking
+        simplify
     )
 end
 
@@ -322,16 +322,16 @@ Base.@nospecializeinfer function build_explicit_observed_function(
         ps = parameters(sys; initial_parameters = true), return_inplace = Val(false),
         param_only = false, throw = true, wrap_delays = is_dde(sys) && !param_only,
         force_time_independent = false, compiler_options::CompilerOptions = CompilerOptions(),
-        chunk_size::Integer = 0, chunk_eltype = Float64, require_chunking::Bool = false, kwargs...
+        chunk_size::Union{Nothing, Integer} = nothing, chunk_eltype = Float64, require_chunking::Bool = false, kwargs...
     )
     return build_explicit_observed_function(
         sys, ts,
         GeneratedFunctionOptions(;
-            expression, eval_expression, eval_module, compiler_options,
+            expression, eval_expression, eval_module, compiler_options, chunk_size, chunk_eltype, require_chunking,
             codegen_function_options = Symbolics.CodegenFunctionOptions(; checkbounds, kwargs...)
         );
         inputs, disturbance_inputs, known_disturbance_inputs, disturbance_argument,
-        output_type, ps, return_inplace, param_only, throw, wrap_delays, force_time_independent, chunk_size, chunk_eltype, require_chunking
+        output_type, ps, return_inplace, param_only, throw, wrap_delays, force_time_independent
     )
 end
 
