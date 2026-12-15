@@ -985,8 +985,9 @@ end
         @test isequal(out, expected)
     end
 
-    # The conversion itself: exact for integers, Bools and lower-precision floats, an
-    # `InexactError` when the base type cannot hold the value.
+    # The conversion itself: integers and Bools (an `InexactError` when the base type cannot
+    # hold the integer exactly) and floats that widen to the base type. Anything else, a
+    # float that would narrow included, is a `TypeError`.
     data = (; real = zeros(1), partials = zeros(2, 1), dual = zeros(Bool, 1))
     s = MTKB.SharedChunkScratch{ForwardDiff.Dual{Nothing, Float64, 2}, typeof(data)}(data)
     MTKB._write_chunk!(s, 1, 3)
@@ -1003,8 +1004,18 @@ end
     s32 = MTKB.SharedChunkScratch{Nothing, typeof(data32)}(data32)
     MTKB._write_chunk!(s32, 1, 2)
     @test MTKB._read_chunk(s32, 1) === 2.0f0
-    @test_throws InexactError MTKB._write_chunk!(s32, 1, 0.1)
+    MTKB._write_chunk!(s32, 1, Float16(0.5))
+    @test MTKB._read_chunk(s32, 1) === 0.5f0
     @test_throws InexactError MTKB._write_chunk!(s32, 1, 2^30 + 1)
+    # narrowing floats, even when exact, and other real types are rejected
+    @test_throws TypeError MTKB._write_chunk!(s32, 1, 0.5)
+    @test_throws TypeError MTKB._write_chunk!(s32, 1, 0.1)
+    @test_throws TypeError MTKB._write_chunk!(s, 1, big(0.5))
+    @test_throws TypeError MTKB._write_chunk!(s, 1, 1 // 2)
+    @test_throws TypeError MTKB._write_chunk!(s, 1, ForwardDiff.Dual{Nothing}(0.5, 1.0))
+    # a Bool is stored as 0.0/1.0, without its strong-zero behaviour
+    MTKB._write_chunk!(s, 1, false)
+    @test MTKB._read_chunk(s, 1) === 0.0 && isnan(MTKB._read_chunk(s, 1) * NaN)
 end
 
 @testset "chunk scratch is built without evaluating code" begin

@@ -151,14 +151,16 @@ Base.@constprop :none @inline function _write_chunk!(scratch::SharedChunkScratch
             data.partials[i, slot] = ForwardDiff.partials(value, i)
         end
         data.dual[slot] = true
-    elseif value isa Real && !(value isa ForwardDiff.Dual)
-        # A real-typed temporary can hold another real type at run time, e.g. the `Int` or
-        # `Bool` branch of `ifelse(c, 0, x)`, or a lower-precision float. Store it as the base
-        # type when that conversion is exact; the next helper then reads it as that type.
+    elseif value isa Integer || _chunk_widens_to(value, eltype(data.real))
+        # A real-typed temporary can hold another real type at run time: the `Int` or `Bool`
+        # branch of `ifelse(c, 0, x)`, or a float of lower precision than the base type. Store
+        # it as the base type; the next helper reads it as that type. An integer must convert
+        # exactly. A `Bool` becomes `0.0`/`1.0` and loses its strong-zero behaviour
+        # (`false * NaN === 0.0`, but `0.0 * NaN` is NaN). Any other value (a wider float, a
+        # rational, a dual of another type) is a `TypeError` below.
         B = eltype(data.real)
         converted = B(value)
-        # `isequal`, not `==`, so that a NaN converts
-        isequal(converted, value) ||
+        value isa Integer && converted != value &&
             throw(InexactError(:shared_chunk_scratch, B, value))
         data.real[slot] = converted
         data.dual[slot] = false
@@ -167,6 +169,11 @@ Base.@constprop :none @inline function _write_chunk!(scratch::SharedChunkScratch
     end
     return nothing
 end
+
+# Whether a float converts to the base type `B` without narrowing (e.g. `Float32` into
+# `Float64` scratch, but not `Float64` into `Float32` scratch).
+@inline _chunk_widens_to(value, ::Type{B}) where {B} =
+    value isa Base.IEEEFloat && B <: Base.IEEEFloat && sizeof(value) <= sizeof(B)
 
 # Dense arrays already have heap identity. Retain that existing object, without
 # copying its contents or boxing an immutable array/view in type-erased storage.
