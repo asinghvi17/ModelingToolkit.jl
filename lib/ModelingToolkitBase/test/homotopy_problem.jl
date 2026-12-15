@@ -117,10 +117,10 @@ end
     # the residual that is solved is chunked only when asked
     @test !(hp0.f.f.f_iip isa MTKB.SharedChunkFunction)
     @test hp1.f.f.f_iip isa MTKB.SharedChunkFunction
-    for λ in (0.0, 0.5, 1.0)
+    for lam in (0.0, 0.5, 1.0)
         r0, r1 = similar(hp0.u0), similar(hp1.u0)
-        hp0.f(r0, hp0.u0, hp0.p, λ)
-        hp1.f(r1, hp1.u0, hp1.p, λ)
+        hp0.f(r0, hp0.u0, hp0.p, lam)
+        hp1.f(r1, hp1.u0, hp1.p, lam)
         @test r1 == r0
     end
     sol0, sol1 = solve(hp0), solve(hp1)

@@ -72,11 +72,12 @@ be wrong mid-sweep.
     # observed function and residual prototype carry over; `initialization_data`,
     # jacobian, and sparsity are deliberately not carried (the latter two encode
     # the `λ = 1` system and would be wrong mid-sweep).
-    shadow, λ = lower_homotopy(sys)
+    # The shadow system and its homotopy parameter.
+    lowered = lower_homotopy(sys)
     # The residual that is solved takes the problem's chunking options, as the standard
     # residual built above does.
     hf = generate_homotopy_residual(
-        shadow, λ; eval_expression, eval_module, checkbounds, cse,
+        lowered...; eval_expression, eval_module, checkbounds, cse,
         chunk_options_from_kwargs(kwargs)...
     )
     swept_f = SciMLBase.NonlinearFunction{_iip}(
