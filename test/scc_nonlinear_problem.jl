@@ -56,6 +56,29 @@ using ModelingToolkit: t_nounits as t, D_nounits as D
     @test istril(StructuralTransformations.sorted_incidence_matrix(model), 2)
 end
 
+@testset "SCC blocks take the explicit chunking options" begin
+    n = 12
+    @variables x[1:n] [irreducible = true] y[1:n] [irreducible = true]
+    @parameters k
+    eqs = [
+        [0 ~ x[i]^3 + k * x[i] - sin(x[mod1(i + 1, n)]) - 1 for i in 1:n];
+        [0 ~ y[i]^3 + k * y[i] - cos(y[mod1(i + 1, n)]) - x[i] for i in 1:n]
+    ]
+    @named chunkmodel = System(eqs)
+    chunkmodel = mtkcompile(chunkmodel)
+    op = [collect(x) .=> 0.5; collect(y) .=> 0.5; k => 1.0]
+    # The automatic default keeps the stateless functions; explicit options chunk each block.
+    p0 = SCCNonlinearProblem(chunkmodel, op)
+    p1 = SCCNonlinearProblem(chunkmodel, op; chunk_size = 1)
+    @test length(p1.probs) == 2
+    @test !any(p -> p.f.f.f_iip isa ModelingToolkitBase.SharedChunkFunction, p0.probs)
+    @test all(p -> p.f.f.f_iip isa ModelingToolkitBase.SharedChunkFunction, p1.probs)
+    @test solve(p1, NewtonRaphson()).u == solve(p0, NewtonRaphson()).u
+    # The cache writer's output (a tuple of buffers) cannot be partitioned: under
+    # `require_chunking` it throws rather than staying whole.
+    @test_throws ArgumentError SCCNonlinearProblem(chunkmodel, op; chunk_size = 1, require_chunking = true)
+end
+
 @testset "sorted_incidence_matrix column permutation" begin
     # Non-square incidence with distinct columns and unmatched dummy derivatives:
     # `var_sccs` alone is an incomplete column permutation (the #4961 failure mode).

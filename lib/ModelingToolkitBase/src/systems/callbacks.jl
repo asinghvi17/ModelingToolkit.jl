@@ -1109,7 +1109,7 @@ Base.@nospecializeinfer function compile_condition(
     end
 
     fs = build_function_wrapper(
-        sys, condit, [Any[u]; p; Any[t]], BuildFunctionWrapperOptions(;
+        sys, condit, [Any[u]; p; Any[t]], BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             u_arg = 1,
             codegen_function_options = opts.codegen
         )
@@ -1565,7 +1565,7 @@ Base.@nospecializeinfer function compile_explicit_affect(
     u_up,
         u_up! = build_function_wrapper(
         sys, (@view rhss[is_u]), [Any[dvs]; _ps; Any[t]],
-        BuildFunctionWrapperOptions(;
+        BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             u_arg = 1, wrap_mtkparameters,
             codegen_function_options = setproperties(
                 opts.codegen, (;
@@ -1578,7 +1578,7 @@ Base.@nospecializeinfer function compile_explicit_affect(
     p_up,
         p_up! = build_function_wrapper(
         sys, (@view rhss[is_p]), [Any[dvs]; _ps; Any[t]],
-        BuildFunctionWrapperOptions(;
+        BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             u_arg = 1, wrap_mtkparameters,
             codegen_function_options = setproperties(
                 opts.codegen, (;

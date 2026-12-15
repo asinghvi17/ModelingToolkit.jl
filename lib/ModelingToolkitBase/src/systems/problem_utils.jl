@@ -2433,6 +2433,7 @@ function _fullspecialize_map_options(opts::SciMLProblemOptions)
     return GeneratedFunctionOptions(;
         expression = Val{true}, codegen.eval_expression, codegen.eval_module,
         compiler_options = opts.init_compiler_options,
+        codegen.chunk_size, codegen.chunk_eltype, codegen.require_chunking,
         codegen_function_options = codegen.codegen
     )
 end

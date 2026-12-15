@@ -349,7 +349,7 @@ function generate_control_function(
         args = (ddvs, args...)
     end
     f = build_function_wrapper(
-        sys, rhss, collect(Any, args), BuildFunctionWrapperOptions(;
+        sys, rhss, collect(Any, args), BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             u_arg = 1 + Int(implicit_dae), p_start = 3 + implicit_dae,
             p_end = length(p) + 2 + implicit_dae,
             codegen_function_options = opts.codegen

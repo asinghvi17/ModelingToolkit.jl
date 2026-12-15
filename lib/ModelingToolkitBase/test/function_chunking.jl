@@ -1,6 +1,13 @@
-using ModelingToolkitBase, Test
+using ModelingToolkitBase, ForwardDiff, Test
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 import ModelingToolkitBase as MTKB
+
+struct OuterChunkTag end
+struct InnerChunkTag end
+# All values and partials of a (possibly nested) dual number, for exact comparison.
+dual_parts(x::ForwardDiff.Dual) =
+    [dual_parts(ForwardDiff.value(x)); reduce(vcat, map(dual_parts, ForwardDiff.partials(x).values); init = Float64[])]
+dual_parts(x::Real) = [Float64(x)]
 
 # A ring of coupled equations: neighbouring outputs share a little work, distant ones none.
 function ring_system(n; name = :ring)
@@ -110,6 +117,28 @@ end
     rhss2 = [eq.rhs for eq in equations(sys2)]
     @test expect_chunked(build_rhs(sys2, rhss2; chunk_size = 20)[2])
     @test !expect_chunked(build_rhs(sys2, rhss2; chunk_size = -1)[2])
+    # the automatic slice chunker declines this function
+    ir = MTKB.SU.subset_ir(MTKB.get_irstructure(sys2), rhss2)
+    @test MTKB._chunk_ranges(ir, rhss2, -1) === nothing
+end
+
+@testset "automatic slices are the statements reachable from each slice" begin
+    full_ir = MTKB.get_irstructure(sys)
+    reachable(r) = length(MTKB.SU.subset_ir(full_ir, rhss[r]))
+    total = reachable(1:n)
+    for target in (150, 300, 1000)
+        ranges = MTKB._chunk_ranges(full_ir, rhss, target)
+        @test ranges !== nothing
+        @test reduce(vcat, collect.(ranges)) == 1:n
+        # a slice is closed as soon as it reaches the target, and not before
+        @test all(r -> reachable(r) >= target, ranges[1:(end - 1)])
+        @test all(r -> reachable(first(r):(last(r) - 1)) < target, ranges[1:(end - 1)])
+    end
+    # the unrelated statements of a shared IR do not affect the sizes
+    subset_ir = MTKB.SU.subset_ir(full_ir, rhss)
+    @test MTKB._chunk_ranges(subset_ir, rhss, 300) == MTKB._chunk_ranges(full_ir, rhss, 300)
+    @test MTKB._chunk_ranges(full_ir, rhss, total) === nothing
+    @test MTKB._chunk_ranges(full_ir, rhss, 0) === nothing
 end
 
 @testset "automatic mode splits a large ODE right-hand side" begin
@@ -136,6 +165,129 @@ end
     du_prob = zeros(nbig)
     prob.f(du_prob, ubig, prob.p, 0.0)
     @test du_prob == expected
+
+    # The default is the stateless slice chunker: ordinary generated helpers, no evaluator
+    # with scratch, so it works for any argument types and is safe to share.
+    @test !MTKB._is_shared_chunk_expr(expr_iip)
+    @test !MTKB._is_shared_chunk_expr(expr_oop)
+    gfw_opts = MTKB.GeneratedFunctionOptions(; expression = Val{false}, wrap_gfw = Val{true})
+    fdefault = MTKB.generate_rhs(bigsys, gfw_opts)
+    @test !(fdefault.f_iip isa MTKB.SharedChunkFunction)
+    @test !(fdefault.f_oop isa MTKB.SharedChunkFunction)
+    funchunked = MTKB.generate_rhs(bigsys, gfw_opts; chunk_size = 0)
+    u32 = Float32.(ubig)
+    du32, ref32 = zeros(Float32, nbig), zeros(Float32, nbig)
+    fdefault(du32, u32, pbig, 0.0f0)
+    funchunked(ref32, u32, pbig, 0.0f0)
+    @test du32 == ref32
+    @test fdefault(u32, pbig, 0.0f0) == funchunked(u32, pbig, 0.0f0)
+    nested = [
+        ForwardDiff.Dual{OuterChunkTag}(
+                ForwardDiff.Dual{InnerChunkTag}(x, 1.0), ForwardDiff.Dual{InnerChunkTag}(0.5, 0.0)
+            ) for x in ubig
+    ]
+    du_nested, ref_nested = similar(nested), similar(nested)
+    fdefault(du_nested, nested, pbig, 0.0)
+    funchunked(ref_nested, nested, pbig, 0.0)
+    @test dual_parts.(du_nested) == dual_parts.(ref_nested)
+end
+
+@testset "explicit chunking options reach the SciML function builders" begin
+    rsys = ring_system(40; name = :optring)
+    ru = rand(40)
+    rp = MTKB.MTKParameters(rsys, [only(parameters(rsys)) => 0.7])
+    fdefault = ODEFunction(rsys; jac = true)
+    @test !(fdefault.f.f_iip isa MTKB.SharedChunkFunction)
+    expected = zeros(40)
+    fdefault(expected, ru, rp, 0.0)
+    Jexpected = zeros(40, 40)
+    fdefault.jac(Jexpected, ru, rp, 0.0)
+
+    # an explicit `chunk_size` selects the shared-temporary chunker for the right-hand side and
+    # the (dense matrix) Jacobian; the out-of-place variant, of inferred container, stays whole
+    f = ODEFunction(rsys; jac = true, chunk_size = 50)
+    @test f.f.f_iip isa MTKB.SharedChunkFunction
+    @test !(f.f.f_oop isa MTKB.SharedChunkFunction)
+    @test f.jac.f_iip isa MTKB.SharedChunkFunction
+    du = zeros(40)
+    f(du, ru, rp, 0.0)
+    @test du == expected
+    J = zeros(40, 40)
+    f.jac(J, ru, rp, 0.0)
+    @test J == Jexpected
+    @test f.jac(ru, rp, 0.0) == Jexpected
+
+    # `require_chunking` without a plain `Array` container cannot chunk both variants
+    @test_throws ArgumentError ODEFunction(rsys; chunk_size = 50, require_chunking = true)
+    freq = ODEFunction(rsys; chunk_size = 50, require_chunking = true, similarto = Array)
+    @test freq.f.f_iip isa MTKB.SharedChunkFunction
+    @test freq.f.f_oop isa MTKB.SharedChunkFunction
+    @test freq.f(ru, rp, 0.0) == expected
+
+    # observed functions are built with the same options
+    @test freq.observed.chunk_size == 50 && freq.observed.require_chunking
+    fobs = ODEFunction(rsys; chunk_size = 1, similarto = Array)
+    xs = collect(unknowns(rsys))
+    obsfn = fobs.observed(xs)
+    @test obsfn.f_oop isa MTKB.SharedChunkFunction
+    @test obsfn(ru, rp, 0.0) == ru
+    @test deepcopy(fobs.observed).chunk_size == 1
+
+    # the options travel with the problem keywords to the initialization problem
+    @variables xd(t)[1:6] yd(t)[1:6]
+    @parameters kd
+    deqs = [
+        [D(xd[i]) ~ kd * yd[i] - xd[i] for i in 1:6];
+        [0 ~ yd[i]^3 + yd[i] - sin(xd[i]) - xd[mod1(i + 1, 6)] for i in 1:6]
+    ]
+    dsys = mtkcompile(System(deqs, t; name = :initchunks))
+    op = [collect(xd) .=> 0.1; kd => 0.5]
+    guesses = collect(yd) .=> 0.2
+    prob0 = ODEProblem{true, MTKB.SciMLBase.FullSpecialize}(dsys, op, (0.0, 1.0); guesses)
+    prob1 = ODEProblem{true, MTKB.SciMLBase.FullSpecialize}(dsys, op, (0.0, 1.0); guesses, chunk_size = 1)
+    init0 = prob0.f.initialization_data.initializeprob
+    init1 = prob1.f.initialization_data.initializeprob
+    @test !(init0.f.f.f_iip isa MTKB.SharedChunkFunction)
+    @test init1.f.f.f_iip isa MTKB.SharedChunkFunction
+    r0, r1 = zeros(length(init0.u0)), zeros(length(init1.u0))
+    init0.f(r0, init0.u0, init0.p)
+    init1.f(r1, init1.u0, init1.p)
+    @test r0 == r1
+
+    # invalid chunking options are reported where the options are made
+    @test_throws ArgumentError MTKB.GeneratedFunctionOptions(; chunk_eltype = Int)
+    @test_throws ArgumentError MTKB.GeneratedFunctionOptions(; chunk_eltype = BigFloat)
+    @test_throws ArgumentError MTKB.GeneratedFunctionOptions(; chunk_size = 0, require_chunking = true)
+    @test_throws ArgumentError MTKB.BuildFunctionWrapperOptions(; chunk_size = 1, chunk_eltype = Float64 => 1)
+    @test_throws ArgumentError ODEFunction(rsys; chunk_size = 50, chunk_eltype = Int)
+
+    # the positional constructors without the chunking fields still work, with chunking unset
+    base = MTKB.GeneratedFunctionOptions(; expression = Val{false})
+    compat = typeof(base)(base.eval_expression, base.eval_module, base.compiler_options, base.codegen)
+    @test compat.chunk_size === nothing && compat.chunk_eltype === Float64 && !compat.require_chunking
+    @test MTKB.chunk_kwargs(compat) == (; chunk_size = 0, chunk_eltype = Float64, require_chunking = false)
+    @test MTKB.chunk_kwargs(compat, -1).chunk_size == -1
+    ofc = MTKB.ObservedFunctionCache(rsys, Dict(), false, false, @__MODULE__, true, true)
+    @test ofc.chunk_size === nothing && !ofc.require_chunking
+end
+
+@testset "require_chunking throws only for a large function it cannot split" begin
+    # a scalar output below the threshold stays whole
+    @test count_helpers(build_rhs(sys, first(rhss); chunk_size = 10^6, require_chunking = true)[2]) == 0
+    # above it, an unsupported shape or container is an error rather than a silent fallback
+    @test_throws ArgumentError build_rhs(sys, first(rhss); chunk_size = 1, require_chunking = true)
+    @test_throws ArgumentError build_rhs(sys, rhss; chunk_size = 1, require_chunking = true, output_type = Tuple)
+    # an unsupported definition form, under `require_chunking` only
+    fn = :(function (out, x)
+        (a, b) = (sin(x), cos(x))
+        local var"##cse#1" = a + x
+        local var"##cse#2" = var"##cse#1" * b
+        out[1] = var"##cse#2" + a
+        out
+    end)
+    types = Dict{Symbol, Any}(Symbol("##cse#1") => Real, Symbol("##cse#2") => Real)
+    @test MTKB._shared_chunk_expr(fn, types, 1, Float64, false, false) === fn
+    @test_throws ArgumentError MTKB._shared_chunk_expr(fn, types, 1, Float64, false, true)
 end
 
 @testset "aliased output still works without chunking; chunked with separate buffers is bitwise equal" begin

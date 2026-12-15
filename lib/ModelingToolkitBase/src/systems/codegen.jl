@@ -7,6 +7,12 @@ const GENERATE_X_KWARGS = """
   callable struct. If this function returns a tuple of functions/expressions, both will
   be identical if `wrap_gfw == Val{true}`.
 $EVAL_EXPR_MOD_KWARGS
+- `chunk_size`, `chunk_eltype`, `require_chunking`: splitting of a very large generated
+  function into helpers, forwarded to `build_function_wrapper` (see
+  [`BuildFunctionWrapperOptions`](@ref)). Generators that take a `GeneratedFunctionOptions`
+  default them from its fields of the same names (see [`GeneratedFunctionOptions`](@ref)):
+  automatic stateless chunking for `generate_rhs`, none elsewhere, unless the options
+  request chunking.
 """
 
 const EXPERIMENTAL_WARNING = """
@@ -276,7 +282,8 @@ function generate_rhs(
         sys::System, opts::GeneratedFunctionOptions;
         implicit_dae::Bool = false, scalar::Bool = false,
         override_discrete::Bool = false, cachesyms = nothing, extra_args::Tuple = (),
-        chunk_size::Integer = -1, chunk_eltype = Float64, require_chunking::Bool = false
+        require_chunking::Bool = opts.require_chunking,
+        chunk_size::Integer = _default_chunk_size(opts, require_chunking, -1), chunk_eltype = opts.chunk_eltype
     )
     require_chunking && chunk_size == 0 && Base.throw(ArgumentError("require_chunking needs a nonzero chunk_size"))
     (; eval_expression, eval_module, compiler_options) = opts
@@ -454,7 +461,7 @@ function generate_diffusion_function(sys::System, opts::GeneratedFunctionOptions
         eqs = vec(eqs)
     end
     p = reorder_parameters(sys, ps)
-    res = build_function_wrapper(sys, eqs, [Any[dvs]; p; Any[get_iv(sys)]], BuildFunctionWrapperOptions(; u_arg = 1, codegen_function_options = opts.codegen))
+    res = build_function_wrapper(sys, eqs, [Any[dvs]; p; Any[get_iv(sys)]], BuildFunctionWrapperOptions(; chunk_kwargs(opts)..., u_arg = 1, codegen_function_options = opts.codegen))
     if expression == Val{true}
         return res
     end
@@ -554,7 +561,8 @@ All other keyword arguments are forwarded to [`build_function_wrapper`](@ref).
 function generate_jacobian(
         sys::System, opts::GeneratedFunctionOptions;
         simplify::Bool = false, sparse::Bool = false,
-        chunk_size::Integer = 0, chunk_eltype = Float64, require_chunking::Bool = false
+        require_chunking::Bool = opts.require_chunking,
+        chunk_size::Integer = _default_chunk_size(opts, require_chunking, 0), chunk_eltype = opts.chunk_eltype
     )
     require_chunking && chunk_size == 0 && Base.throw(ArgumentError("require_chunking needs a nonzero chunk_size"))
     (; eval_expression, eval_module, compiler_options) = opts
@@ -618,7 +626,8 @@ All other keyword arguments are forwarded to [`build_function_wrapper`](@ref).
 """
 function generate_tgrad(
         sys::System, opts::GeneratedFunctionOptions; simplify::Bool = false,
-        chunk_size::Integer = 0, chunk_eltype = Float64, require_chunking::Bool = false
+        require_chunking::Bool = opts.require_chunking,
+        chunk_size::Integer = _default_chunk_size(opts, require_chunking, 0), chunk_eltype = opts.chunk_eltype
     )
     require_chunking && chunk_size == 0 && Base.throw(ArgumentError("require_chunking needs a nonzero chunk_size"))
     (; eval_expression, eval_module, compiler_options) = opts
@@ -717,7 +726,7 @@ function generate_W(
 
     p = reorder_parameters(sys, ps)
     res = build_function_wrapper(
-        sys, W, [Any[dvs]; p; Any[W_GAMMA, t]], BuildFunctionWrapperOptions(;
+        sys, W, [Any[dvs]; p; Any[W_GAMMA, t]], BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             u_arg = 1, p_end = 1 + length(p),
             codegen_function_options = setproperties(opts.codegen, (; wrap_code))
         )
@@ -762,7 +771,7 @@ function generate_dae_jacobian(
     p = reorder_parameters(sys, ps)
     res = build_function_wrapper(
         sys, jac, [Any[derivatives, dvs]; p; Any[W_GAMMA, t]],
-        BuildFunctionWrapperOptions(;
+        BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             u_arg = 2, p_start = 3, p_end = 2 + length(p),
             codegen_function_options = opts.codegen
         )
@@ -791,7 +800,7 @@ function generate_history(sys::System, u0, opts::GeneratedFunctionOptions)
     wrap_gfw = wrap_gfw_val(opts)
     p = reorder_parameters(sys)
     res = build_function_wrapper(
-        sys, u0, [p; Any[get_iv(sys)]], BuildFunctionWrapperOptions(;
+        sys, u0, [p; Any[get_iv(sys)]], BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             p_start = 1, p_end = length(p), wrap_delays = false,
             codegen_function_options = setproperties(opts.codegen, (; similarto = typeof(u0)))
         )
@@ -820,7 +829,7 @@ function generate_trajectory(sys::System, expr, opts::GeneratedFunctionOptions)
     wrap_gfw = wrap_gfw_val(opts)
     p = reorder_parameters(sys)
     res = build_function_wrapper(
-        sys, expr, [p; Any[get_iv(sys)]], BuildFunctionWrapperOptions(;
+        sys, expr, [p; Any[get_iv(sys)]], BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             p_start = 1, p_end = length(p), wrap_delays = false,
             codegen_function_options = opts.codegen
         )
@@ -1035,7 +1044,7 @@ function generate_boundary_conditions(
     _p = reorder_parameters(sys, ps)
 
     res = build_function_wrapper(
-        sys, exprs, [_p; Any[iv]], BuildFunctionWrapperOptions(;
+        sys, exprs, [_p; Any[iv]], BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             output_type = Array,
             p_start = 1, histfn = (p, t) -> BVP_SOLUTION(t),
             histfn_symbolic = BVP_SOLUTION, wrap_delays = true,
@@ -1081,7 +1090,7 @@ function generate_cost(sys::System, opts::GeneratedFunctionOptions)
     end
     u_arg = is_time_dependent(sys) ? -1 : 1
     res = build_function_wrapper(
-        sys, obj, collect(Any, args), BuildFunctionWrapperOptions(;
+        sys, obj, collect(Any, args), BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             p_start, p_end, wrap_delays, u_arg,
             histfn = (p, t) -> BVP_SOLUTION(t), histfn_symbolic = BVP_SOLUTION,
             codegen_function_options = opts.codegen
@@ -1129,7 +1138,7 @@ function generate_bvp_cost(sys::System, opts::GeneratedFunctionOptions)
     # The histfn mechanism replaces BVP_SOLUTION with the sol argument
     res = build_function_wrapper(
         sys, obj, Vector{Any}(ps),
-        BuildFunctionWrapperOptions(;
+        BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             p_start = 1,  # sol goes before parameters
             p_end = length(ps),
             wrap_delays = true,
@@ -1179,7 +1188,7 @@ function generate_cost_gradient(
     dvs = flat_unknowns(sys)
     ps = reorder_parameters(sys)
     exprs = calculate_cost_gradient(sys; simplify)
-    res = build_function_wrapper(sys, exprs, [Any[dvs]; ps], BuildFunctionWrapperOptions(; u_arg = 1, codegen_function_options = opts.codegen))
+    res = build_function_wrapper(sys, exprs, [Any[dvs]; ps], BuildFunctionWrapperOptions(; chunk_kwargs(opts)..., u_arg = 1, codegen_function_options = opts.codegen))
     return maybe_compile_function(
         expression, wrap_gfw, (2, 2, is_split(sys)), res; eval_expression, eval_module
     )
@@ -1240,7 +1249,7 @@ function generate_cost_hessian(
     if sparse
         sparsity = similar(exprs, Float64)
     end
-    res = build_function_wrapper(sys, exprs, [Any[dvs]; ps], BuildFunctionWrapperOptions(; u_arg = 1, codegen_function_options = opts.codegen))
+    res = build_function_wrapper(sys, exprs, [Any[dvs]; ps], BuildFunctionWrapperOptions(; chunk_kwargs(opts)..., u_arg = 1, codegen_function_options = opts.codegen))
     fn = maybe_compile_function(
         expression, wrap_gfw, (2, 2, is_split(sys)), res; eval_expression, eval_module
     )
@@ -1413,7 +1422,7 @@ function generate_cons(sys::System, opts::GeneratedFunctionOptions)
     cons = canonical_constraints(sys; scalarize = false)
     dvs = flat_unknowns(sys)
     ps = reorder_parameters(sys)
-    res = build_function_wrapper(sys, cons, [Any[dvs]; ps], BuildFunctionWrapperOptions(; u_arg = 1, codegen_function_options = opts.codegen))
+    res = build_function_wrapper(sys, cons, [Any[dvs]; ps], BuildFunctionWrapperOptions(; chunk_kwargs(opts)..., u_arg = 1, codegen_function_options = opts.codegen))
     return maybe_compile_function(
         expression, wrap_gfw, (2, 2, is_split(sys)), res; eval_expression, eval_module
     )
@@ -1473,7 +1482,7 @@ function generate_constraint_jacobian(
         sparsity = calculate_constraint_jacobian(
         sys; simplify, sparse, return_sparsity = true
     )
-    res = build_function_wrapper(sys, jac, [Any[dvs]; ps], BuildFunctionWrapperOptions(; u_arg = 1, codegen_function_options = opts.codegen))
+    res = build_function_wrapper(sys, jac, [Any[dvs]; ps], BuildFunctionWrapperOptions(; chunk_kwargs(opts)..., u_arg = 1, codegen_function_options = opts.codegen))
     fn = maybe_compile_function(
         expression, wrap_gfw, (2, 2, is_split(sys)), res; eval_expression, eval_module
     )
@@ -1534,7 +1543,7 @@ function generate_constraint_hessian(
         sparsity = calculate_constraint_hessian(
         sys; simplify, sparse, return_sparsity = true
     )
-    res = build_function_wrapper(sys, hess, [Any[dvs]; ps], BuildFunctionWrapperOptions(; u_arg = 1, codegen_function_options = opts.codegen))
+    res = build_function_wrapper(sys, hess, [Any[dvs]; ps], BuildFunctionWrapperOptions(; chunk_kwargs(opts)..., u_arg = 1, codegen_function_options = opts.codegen))
     fn = maybe_compile_function(
         expression, wrap_gfw, (2, 2, is_split(sys)), res; eval_expression, eval_module
     )
@@ -1561,7 +1570,7 @@ function generate_multiobjective_cost(sys::System, opts::GeneratedFunctionOption
     objs = costs(sys)
     dvs = flat_unknowns(sys)
     ps = reorder_parameters(sys)
-    res = build_function_wrapper(sys, objs, [Any[dvs]; ps], BuildFunctionWrapperOptions(; u_arg = 1, codegen_function_options = opts.codegen))
+    res = build_function_wrapper(sys, objs, [Any[dvs]; ps], BuildFunctionWrapperOptions(; chunk_kwargs(opts)..., u_arg = 1, codegen_function_options = opts.codegen))
     return maybe_compile_function(
         expression, wrap_gfw, (2, 2, is_split(sys)), res; eval_expression, eval_module
     )
@@ -1621,7 +1630,7 @@ function generate_multiobjective_jacobian(
         sparsity = calculate_multiobjective_jacobian(
         sys; simplify, sparse, return_sparsity = true
     )
-    res = build_function_wrapper(sys, jac, [Any[dvs]; ps], BuildFunctionWrapperOptions(; u_arg = 1, codegen_function_options = opts.codegen))
+    res = build_function_wrapper(sys, jac, [Any[dvs]; ps], BuildFunctionWrapperOptions(; chunk_kwargs(opts)..., u_arg = 1, codegen_function_options = opts.codegen))
     fn = maybe_compile_function(
         expression, wrap_gfw, (2, 2, is_split(sys)), res; eval_expression, eval_module
     )
@@ -1686,7 +1695,7 @@ function generate_multiobjective_hessian(
         sys; simplify, sparse, return_sparsity = true
     )
     fns = map(hess) do H
-        res = build_function_wrapper(sys, H, [Any[dvs]; ps], BuildFunctionWrapperOptions(; u_arg = 1, codegen_function_options = opts.codegen))
+        res = build_function_wrapper(sys, H, [Any[dvs]; ps], BuildFunctionWrapperOptions(; chunk_kwargs(opts)..., u_arg = 1, codegen_function_options = opts.codegen))
         maybe_compile_function(
             expression, wrap_gfw, (2, 2, is_split(sys)), res; eval_expression, eval_module
         )
@@ -1743,7 +1752,7 @@ function generate_control_jacobian(
     ps = parameters(sys; initial_parameters = true)
     jac = calculate_control_jacobian(sys; simplify = simplify, sparse = sparse)
     p = reorder_parameters(sys, ps)
-    res = build_function_wrapper(sys, jac, [Any[dvs]; p; Any[get_iv(sys)]], BuildFunctionWrapperOptions(; u_arg = 1, codegen_function_options = opts.codegen))
+    res = build_function_wrapper(sys, jac, [Any[dvs]; p; Any[get_iv(sys)]], BuildFunctionWrapperOptions(; chunk_kwargs(opts)..., u_arg = 1, codegen_function_options = opts.codegen))
     return maybe_compile_function(
         expression, wrap_gfw, (2, 3, is_split(sys)), res; eval_expression, eval_module
     )
@@ -1903,7 +1912,7 @@ function generate_paramjac(
         nargs = 3
     end
     res = build_function_wrapper(
-        sys, pjac, args, BuildFunctionWrapperOptions(;
+        sys, pjac, args, BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             u_arg = 1,
             codegen_function_options = setproperties(opts.codegen, (; wrap_code))
         )
@@ -2137,7 +2146,8 @@ Base.@nospecializeinfer function build_explicit_observed_function(
         throw = true,
         wrap_delays = is_dde(sys) && !param_only,
         force_time_independent = false,
-        chunk_size::Integer = 0, chunk_eltype = Float64, require_chunking::Bool = false
+        require_chunking::Bool = opts.require_chunking,
+        chunk_size::Integer = _default_chunk_size(opts, require_chunking, 0), chunk_eltype = opts.chunk_eltype
     )
     require_chunking && chunk_size == 0 && Base.throw(ArgumentError("require_chunking needs a nonzero chunk_size"))
     (; eval_expression, eval_module, compiler_options) = opts
@@ -2414,7 +2424,7 @@ function generate_update_A(
     A = SU.ArrayMaker{VartypeT}(regions, values; shape = first(regions))
 
     res = build_function_wrapper(
-        sys, A, [Any[]; ps; collect(cachesyms)], BuildFunctionWrapperOptions(;
+        sys, A, [Any[]; ps; collect(cachesyms)], BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             p_start = 1, n_param_buffers = length(ps),
             codegen_function_options = setproperties(opts.codegen, (; similarto = typeof(A)))
         )
@@ -2455,7 +2465,7 @@ function generate_update_A(
     ps = reorder_parameters(sys)
 
     res = build_function_wrapper(
-        sys, parent(A), [Any[]; ps; collect(cachesyms)], BuildFunctionWrapperOptions(;
+        sys, parent(A), [Any[]; ps; collect(cachesyms)], BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             p_start = 1, n_param_buffers = length(ps),
             codegen_function_options = setproperties(opts.codegen, (; similarto = Vector{SymbolicT}))
         )
@@ -2505,7 +2515,7 @@ function generate_update_A(
         parA[i] = Symbolics.COMMON_ZERO
     end
     res = build_function_wrapper(
-        sys, parA, [Any[]; ps; collect(cachesyms)], BuildFunctionWrapperOptions(;
+        sys, parA, [Any[]; ps; collect(cachesyms)], BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             p_start = 1, n_param_buffers = length(ps),
             codegen_function_options = setproperties(opts.codegen, (; similarto = Matrix{SymbolicT}))
         )
@@ -2552,7 +2562,7 @@ function generate_update_b(
     b = SU.ArrayMaker{VartypeT}(regions, values; shape = first(regions))
 
     res = build_function_wrapper(
-        sys, b, [Any[]; ps; collect(cachesyms)], BuildFunctionWrapperOptions(;
+        sys, b, [Any[]; ps; collect(cachesyms)], BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
             p_start = 1, n_param_buffers = length(ps),
             codegen_function_options = setproperties(opts.codegen, (; similarto = typeof(b)))
         )
@@ -2622,7 +2632,7 @@ function generate_custom_function(
         build_function_wrapper(
             sys, exprs,
             [Any[dvs]; p; collect(cachesyms); Any[get_iv(sys)]],
-            BuildFunctionWrapperOptions(;
+            BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
                 u_arg = 1, n_param_buffers = length(p),
                 codegen_function_options = opts.codegen
             )
@@ -2631,7 +2641,7 @@ function generate_custom_function(
         build_function_wrapper(
             sys, exprs,
             [Any[dvs]; p],
-            BuildFunctionWrapperOptions(;
+            BuildFunctionWrapperOptions(; chunk_kwargs(opts)...,
                 u_arg = 1,
                 codegen_function_options = opts.codegen
             )

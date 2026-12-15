@@ -94,23 +94,91 @@ type is invariant to their values.
 - `compiler_options`: a [`CompilerOptions`](@ref).
 - `codegen_function_options`: a `Symbolics.CodegenFunctionOptions` with the code-generation
   options forwarded down to `build_function_wrapper`.
+- `chunk_size`, `chunk_eltype`, `require_chunking`: the chunking options (see
+  [`BuildFunctionWrapperOptions`](@ref)) forwarded by every generator that takes these options
+  to `build_function_wrapper`. `chunk_size = nothing` (the default) keeps each generator's
+  own default: automatic stateless chunking of a very large `generate_rhs` and none elsewhere.
+  A positive `chunk_size` or `require_chunking = true` opts in to the shared-temporary chunker
+  (`require_chunking` alone uses its default target). A generator that cannot chunk a function
+  above the threshold throws under `require_chunking` rather than building it whole.
 """
 struct GeneratedFunctionOptions{expression, wrap_gfw}
     eval_expression::Bool
     eval_module::Module
     compiler_options::CompilerOptions
     codegen::Symbolics.CodegenFunctionOptions
+    chunk_size::Union{Nothing, Int}
+    chunk_eltype::Any
+    require_chunking::Bool
+end
+
+# The positional form without the chunking fields, as before they were added.
+function GeneratedFunctionOptions{E, W}(
+        eval_expression::Bool, eval_module::Module, compiler_options::CompilerOptions,
+        codegen::Symbolics.CodegenFunctionOptions
+    ) where {E, W}
+    return GeneratedFunctionOptions{E, W}(
+        eval_expression, eval_module, compiler_options, codegen, nothing, Float64, false
+    )
 end
 
 function GeneratedFunctionOptions(;
         expression = Val{true}, wrap_gfw = Val{false},
         eval_expression = false, eval_module = @__MODULE__,
         compiler_options::CompilerOptions = CompilerOptions(),
-        codegen_function_options::Symbolics.CodegenFunctionOptions = Symbolics.CodegenFunctionOptions()
+        codegen_function_options::Symbolics.CodegenFunctionOptions = Symbolics.CodegenFunctionOptions(),
+        chunk_size::Union{Nothing, Integer} = nothing, chunk_eltype = Float64,
+        require_chunking::Bool = false
     )
+    _check_chunk_options(something(chunk_size, -1), chunk_eltype, require_chunking)
     return GeneratedFunctionOptions{_gfo_bool(expression), _gfo_bool(wrap_gfw)}(
-        eval_expression, eval_module, compiler_options, codegen_function_options
+        eval_expression, eval_module, compiler_options, codegen_function_options,
+        chunk_size === nothing ? nothing : Int(chunk_size), chunk_eltype, require_chunking
     )
+end
+
+# Validate chunking options where they are constructed, so a bad `chunk_eltype` is reported
+# even when no function is large enough to be chunked.
+function _check_chunk_options(chunk_size::Integer, chunk_eltype, require_chunking::Bool)
+    require_chunking && chunk_size == 0 &&
+        throw(ArgumentError("require_chunking needs a nonzero chunk_size"))
+    chunk_eltype isa Type && isconcretetype(chunk_eltype) && isbitstype(chunk_eltype) &&
+        chunk_eltype <: Real ||
+        throw(ArgumentError("chunk_eltype must be a concrete isbits floating-point or dual type"))
+    base_type = chunk_eltype <: ForwardDiff.Dual ? ForwardDiff.valtype(chunk_eltype) : chunk_eltype
+    base_type in (Float16, Float32, Float64) ||
+        throw(ArgumentError("chunk_eltype must have a Float16, Float32 or Float64 base type"))
+    return nothing
+end
+
+"""
+    chunk_kwargs(opts::GeneratedFunctionOptions, default::Int = 0)
+
+The `chunk_size`, `chunk_eltype` and `require_chunking` keywords that a generator taking
+`opts` forwards to [`BuildFunctionWrapperOptions`](@ref). `default` is the generator's own
+`chunk_size` when `opts` does not set one (`-1`, automatic, for `generate_rhs`; `0`, off,
+elsewhere). `require_chunking` without a `chunk_size` uses the default target.
+"""
+function chunk_kwargs(opts::GeneratedFunctionOptions, default::Int = 0)
+    chunk_size = _default_chunk_size(opts, opts.require_chunking, default)
+    return (; chunk_size, chunk_eltype = opts.chunk_eltype, require_chunking = opts.require_chunking)
+end
+
+# The chunking options among forwarded problem keywords `kwargs`, as keywords for a
+# `GeneratedFunctionOptions` built by a constructor that takes only some options from them.
+function chunk_options_from_kwargs(kwargs)
+    return (;
+        chunk_size = get(kwargs, :chunk_size, nothing),
+        chunk_eltype = get(kwargs, :chunk_eltype, Float64),
+        require_chunking = get(kwargs, :require_chunking, false),
+    )
+end
+
+# The `chunk_size` of `opts`, or for none, the default target under `require_chunking` and the
+# generator's own `default` otherwise.
+function _default_chunk_size(opts::GeneratedFunctionOptions, require_chunking::Bool, default::Int)
+    opts.chunk_size === nothing || return opts.chunk_size
+    return require_chunking ? -1 : default
 end
 
 # Recover the `expression`/`wrap_gfw` switches as `Val` types for dispatch into
@@ -130,20 +198,21 @@ have a `GeneratedFunctionOptions` (`opts.codegen` off a `SciMLFunctionOptions`) 
 function ObservedFunctionCache(
         sys, opts::GeneratedFunctionOptions{E}; steady_state::Bool = false
     ) where {E}
-    (; eval_expression, eval_module) = opts
+    (; eval_expression, eval_module, chunk_size, chunk_eltype, require_chunking) = opts
     checkbounds = opts.codegen.checkbounds
     optimize = opts.codegen.optimize
     return if E
         :(
             $ObservedFunctionCache(
                 $sys, Dict(), $steady_state, $eval_expression,
-                $eval_module, $checkbounds, $optimize
+                $eval_module, $checkbounds, $optimize, $chunk_size, $chunk_eltype,
+                $require_chunking
             )
         )
     else
         ObservedFunctionCache(
             sys, Dict(), steady_state, eval_expression, eval_module, checkbounds,
-            optimize,
+            optimize, chunk_size, chunk_eltype, require_chunking
         )
     end
 end
@@ -213,10 +282,12 @@ don't consume it.
 - `initialization_data`: optional `OverrideInitData` for problem initialization.
 - `check_compatibility`: whether to validate the system against the target
   `*Function`/`*Problem` type before assembling it.
-- `expression`, `eval_expression`, `eval_module`, `compiler_options`, and the
-  `Symbolics.CodegenFunctionOptions` fields (`checkbounds`, `optimize`,
-  `nanmath`, `wrap_code`, `iip_config`, `sort_addmul`, `similarto`,
-  `outputidxs`, `skipzeros`): forwarded into the nested `codegen`.
+- `expression`, `eval_expression`, `eval_module`, `compiler_options`, the chunking
+  options `chunk_size`, `chunk_eltype` and `require_chunking` (see
+  [`GeneratedFunctionOptions`](@ref)), and the `Symbolics.CodegenFunctionOptions` fields
+  (`checkbounds`, `optimize`, `nanmath`, `wrap_code`, `iip_config`, `sort_addmul`,
+  `similarto`, `outputidxs`, `skipzeros`): forwarded into the nested `codegen`, from which
+  the right-hand side, Jacobian, time-gradient and observed functions are generated.
 
 Any other keyword is accepted and silently dropped (forwarded into, and
 discarded by, `Symbolics.CodegenFunctionOptions`'s own trailing `kwargs...`).
@@ -256,6 +327,8 @@ function SciMLFunctionOptions(;
         nanmath::Bool = true, wrap_code::Tuple = (identity, identity),
         iip_config::NTuple{2, Bool} = (true, true), sort_addmul::Bool = false,
         similarto = nothing, outputidxs = nothing, skipzeros::Bool = false,
+        chunk_size::Union{Nothing, Integer} = nothing, chunk_eltype = Float64,
+        require_chunking::Bool = false,
         kwargs...,
     )
     E = _gfo_bool(expression)
@@ -268,7 +341,7 @@ function SciMLFunctionOptions(;
     # to be named here for this to be safe — unknown keywords are dropped, not errored on.
     codegen = GeneratedFunctionOptions(;
         expression = Val{E}, wrap_gfw = Val{true}, eval_expression, eval_module,
-        compiler_options,
+        compiler_options, chunk_size, chunk_eltype, require_chunking,
         codegen_function_options = Symbolics.CodegenFunctionOptions(;
             nanmath, wrap_code, checkbounds, iip_config, sort_addmul, optimize,
             similarto, outputidxs, skipzeros, kwargs...,
@@ -786,16 +859,22 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   argument.
 - `extra_assignments`: Extra `Assignment` statements to prefix to `expr`, after all other
   assignments.
-- `chunk_size`: `0` disables chunking. A positive value partitions a scalar-vector
-  CPU function above that reachable-IR threshold, targeting that many emitted
-  statements per helper. A negative value uses `$DEFAULT_CHUNK_THRESHOLD` and
-  `$DEFAULT_CHUNK_SIZE`. Computations retain their original order and are emitted
+- `chunk_size`: `0` (the default) disables chunking.
+  A negative value is automatic chunking: a vector function reaching more than
+  `$DEFAULT_CHUNK_THRESHOLD` statements is split into stateless helpers of about
+  `$DEFAULT_CHUNK_SIZE` statements that each build a slice of the output, unless they would
+  recompute too many shared subexpressions. This is what `generate_rhs` does by default.
+  A positive value (or `require_chunking`) opts in to the shared-temporary chunker: a dense
+  `Array` function (vector or matrix) above that reachable-IR threshold (`$DEFAULT_CHUNK_THRESHOLD`
+  with `require_chunking` alone) is partitioned into helpers of about that many emitted
+  statements (`$DEFAULT_CHUNK_SIZE`). Computations retain their original order and are emitted
   once; typed scalar temporaries needed by later helpers use preallocated scratch.
   A live non-scalar, nested control flow or array kernel can exceed the target.
   Plain `Array` output containers support both variants; when the container is
   inferred, only the in-place variant is split. Out-of-place evaluation allocates
-  its result as usual. Each callable owns mutable scratch and is neither reentrant
-  nor safe for concurrent calls; use `deepcopy` for independent owners.
+  its result as usual. The resulting `SharedChunkFunction` owns mutable scratch and is
+  neither reentrant nor safe for concurrent calls; `copy` or `deepcopy` it (or the
+  function wrapper holding it) for each independent caller, e.g. each thread.
 - `chunk_eltype`: Base floating-point type (`Float16`, `Float32` or `Float64`,
   default `Float64`) of real scratch. Each slot preallocates a value and 15
   ForwardDiff partials, with a scalar/dual tag to retain the original type of
@@ -807,10 +886,14 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   boolean temporaries use separate typed slots. Built-in scalar n-ary `+`/`*`
   retain Base's exact left-fold order during AD without its boxed vararg fallback;
   non-scalar calls retain ordinary dispatch.
-- `require_chunking`: Fail with `ArgumentError` for unsupported configurations or
-  when a function above the threshold has no legal cut. Small supported functions
-  stay whole. This is not a hard size cap. Specify a plain `Array` container via
-  `output_type` or `similarto` to require chunking of both function variants.
+  Integer, `Bool` and lower-precision float values held by a real temporary are stored
+  exactly as the base type.
+- `require_chunking`: Fail with `ArgumentError` when a function above the threshold
+  cannot be partitioned: an unsupported output shape (sparse arrays, tuples, scalars),
+  container, indexing or code-generation option, scope control, definition form, or
+  no legal cut. Functions below the threshold stay whole whatever their shape. This is
+  not a hard size cap. Specify a plain `Array` container via `output_type` or
+  `similarto` to require chunking of both function variants.
 - `codegen_function_options`: A [`Symbolics.CodegenFunctionOptions`](@ref) holding the
   code-generation options forwarded to `codegen_function`. `build_function_wrapper` reads
   `wrap_code` and `optimize` from it and writes the transformed values back (the composed
@@ -857,7 +940,7 @@ function BuildFunctionWrapperOptions(;
     # `wrap_code`/`optimize` from it and writes the transformed values back before calling
     # `codegen_function`). The backwards-compatible keyword form of `build_function_wrapper`
     # is responsible for assembling that `CodegenFunctionOptions` from loose keywords.
-    require_chunking && chunk_size == 0 && throw(ArgumentError("require_chunking needs a nonzero chunk_size"))
+    _check_chunk_options(chunk_size, chunk_eltype, require_chunking)
     return BuildFunctionWrapperOptions(
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
@@ -904,10 +987,135 @@ Base.@nospecializeinfer function build_function_wrapper(
     return build_function_wrapper(sys, expr, collect(Any, args), opts)
 end
 
-# Keep the existing plain-Array eligibility contract. An inferred out-of-place
-# container stays whole; labelled/static/custom containers are not newly enabled.
+# An explicitly requested container is chunked only if it is a plain `Array` (`nothing`, the
+# container of the runtime arguments, is handled by each chunker): the `vcat` of the slices
+# would lose or duplicate the metadata of labelled and static containers.
 _is_plain_array_type(::Nothing) = true
 _is_plain_array_type(T) = T isa Type && T <: Array
+
+# Automatic chunking (a negative `chunk_size` without `require_chunking`, the default of
+# `generate_rhs`) uses the stateless slice chunker below: each helper is an ordinary generated
+# function, so the result is safe to share between threads and copies, and works for any
+# argument types. The shared-temporary chunker (`shared_chunking.jl`), whose evaluators own
+# mutable scratch, runs only when chunking is explicitly requested.
+
+# Contiguous slices of the output vector `expr`, each reaching about `target` statements of
+# `ir`, or `nothing` if the function should not be chunked. Only the statements reachable from
+# the elements of `expr` are counted (a graph traversal, `ir` is typically shared with much
+# unrelated work), and each slice is grown element by element until its own reachable
+# statements, which are exactly what its helper has to compile, reach `target`.
+function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
+    chunk_size == 0 && return nothing
+    expr isa AbstractVector{SymbolicT} || return nothing
+    auto = chunk_size < 0
+    target = auto ? DEFAULT_CHUNK_SIZE : chunk_size
+    idxs = map(Base.Fix1(getindex, ir), expr)
+    nverts = length(ir)
+    visited = falses(nverts)
+    reachable = Int32[]
+    for idx in idxs
+        visited[idx] && continue
+        SU.get_reachability!(reachable, ir, idx; visited)
+        visited[idx] = true
+        push!(reachable, idx)
+    end
+    total = length(reachable)
+    total > (auto ? DEFAULT_CHUNK_THRESHOLD : target) || return nothing
+
+    ranges = UnitRange{Int}[]
+    chunked = 0
+    start = 1
+    empty!(reachable)
+    fill!(visited, false)
+    for (i, idx) in enumerate(idxs)
+        if !visited[idx]
+            SU.get_reachability!(reachable, ir, idx; visited)
+            visited[idx] = true
+            push!(reachable, idx)
+        end
+        if length(reachable) >= target || i == length(idxs)
+            push!(ranges, start:i)
+            chunked += length(reachable)
+            start = i + 1
+            empty!(reachable)
+            fill!(visited, false)
+        end
+    end
+    length(ranges) > 1 || return nothing
+    # Helpers recompute the statements shared between slices.
+    auto && chunked > DEFAULT_MAX_CHUNK_DUPLICATION * total && return nothing
+    return ranges
+end
+
+# Combine the helper functions `helpers` (generated anonymous `:function` expressions with the
+# same signature) into one function with that signature. The in-place version calls each
+# helper in turn and returns `out`, the out-of-place version `vcat`s the results of the helpers.
+function _call_chunks(helpers::Vector{Expr}, iip::Bool)
+    signature = helpers[1].args[1]
+    all(arg -> arg isa Symbol, signature.args) || return nothing
+    body = Expr(:block)
+    results = Expr(:call, :vcat)
+    for helper in helpers
+        call = Expr(:call, helper)
+        append!(call.args, signature.args)
+        push!(iip ? body.args : results.args, call)
+    end
+    push!(body.args, iip ? signature.args[1] : results)
+    return Expr(:function, signature, body)
+end
+
+# Build `expr` as the `chunk_ranges` slices, each by a recursive call of
+# `build_function_wrapper` that makes its own minimal IR, and combine the helpers. Returns
+# `nothing` if the helpers cannot be combined. The out-of-place function is the `vcat` of the
+# slices only if the container type is given explicitly as a plain `Array`; otherwise it is the
+# ordinary whole-function one, since its container is decided by the runtime arguments and
+# `vcat` of the slices would not preserve it (it is only compiled if called).
+function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chunk_ranges)
+    vcat_oop = opts.output_type !== nothing || opts.codegen.similarto !== nothing
+    helper_iip_config = (vcat_oop, true)
+    oop_helpers = Expr[]
+    iip_helpers = Expr[]
+    for range in chunk_ranges
+        helper_opts = setproperties(
+            opts, (;
+                chunk_size = 0, require_chunking = false,
+                codegen = setproperties(
+                    opts.codegen, (; outputidxs = collect(range), iip_config = helper_iip_config)
+                ),
+            )
+        )
+        oop, iip = build_function_wrapper(sys, expr[range], args, helper_opts)
+        vcat_oop && push!(oop_helpers, oop)
+        push!(iip_helpers, iip)
+    end
+    iip = _call_chunks(iip_helpers, true)
+    iip === nothing && return nothing
+    if vcat_oop
+        oop = _call_chunks(oop_helpers, false)
+    else
+        whole_opts = setproperties(
+            opts, (;
+                chunk_size = 0, require_chunking = false,
+                codegen = setproperties(opts.codegen, (; iip_config = (true, false))),
+            )
+        )
+        oop = build_function_wrapper(sys, expr, args, whole_opts)[1]
+    end
+    oop === nothing && return nothing
+    return oop, iip
+end
+
+# The number of `ir` statements reachable from the symbolic values in `expr` (an array, a
+# tuple, a scalar or nothing), as the chunking threshold counts them.
+function _chunk_ir_size(ir::IRStructure{VartypeT}, expr)
+    leaves = SymbolicT[]
+    _chunk_ir_leaves!(leaves, expr)
+    isempty(leaves) && return 0
+    return length(SU.subset_ir(ir, leaves))
+end
+_chunk_ir_leaves!(out, x::SymbolicT) = push!(out, x)
+_chunk_ir_leaves!(out, x::Union{AbstractArray, Tuple}) = (foreach(y -> _chunk_ir_leaves!(out, y), x); out)
+_chunk_ir_leaves!(out, x) = out
 
 include("shared_chunking.jl")
 
@@ -932,6 +1140,7 @@ Base.@nospecializeinfer function build_function_wrapper(
         histfn_symbolic, create_bindings, output_type, mkarray, wrap_mtkparameters,
         extra_assignments, n_param_buffers, chunk_size, chunk_eltype, require_chunking,
     ) = opts
+    orig_args = args
     # Resolve the `sys`/`args`-dependent defaults (left as `nothing` when constructing the
     # options without a `sys` in scope). `length(args)` here is the original argument count,
     # before `wrap_delays` may insert the history-function argument below.
@@ -994,23 +1203,47 @@ Base.@nospecializeinfer function build_function_wrapper(
         SU.populate_ir!(ir, subexpr)
     end
 
-    # Eligibility is decided here; partition only after the ordinary wrapper and
-    # codegen transforms, so helpers share one emitted statement stream.
-    can_chunk = (expr isa AbstractVector{SymbolicT} || (expr isa AbstractVector && isempty(expr))) && opts.codegen.iip_config == (true, true) && !wrap_delays &&
-        !create_bindings && isempty(compress_args) && isempty(extra_assignments) &&
-        pref === nothing && all(==(identity), opts.codegen.wrap_code) &&
-        (opts.codegen.outputidxs === nothing ||
-            (opts.codegen.outputidxs isa AbstractVector{<:Integer} && length(opts.codegen.outputidxs) == length(expr))) &&
-        mkarray === nothing && _is_plain_array_type(output_type) &&
-        _is_plain_array_type(opts.codegen.similarto)
-    require_chunking && !can_chunk && throw(ArgumentError(
-        "require_chunking: unsupported output shape ($(typeof(expr))), container, indexing or code-generation options"))
+    # Automatic chunking: the stateless slice chunker, decided here from the reachable
+    # statements, before any of the work below is done on the whole function. The chunked
+    # in-place function requires that `out` does not alias any input.
+    if chunk_size < 0 && !require_chunking && opts.codegen.iip_config == (true, true) &&
+            !wrap_delays && !create_bindings && isempty(compress_args) &&
+            isempty(extra_assignments) && pref === nothing &&
+            all(==(identity), opts.codegen.wrap_code) && opts.codegen.outputidxs === nothing &&
+            mkarray === nothing && _is_plain_array_type(output_type) &&
+            _is_plain_array_type(opts.codegen.similarto)
+        chunk_ranges = _chunk_ranges(ir, expr, chunk_size)
+        if chunk_ranges !== nothing
+            chunked = _build_chunked(sys, expr, orig_args, opts, chunk_ranges)
+            chunked === nothing || return chunked
+        end
+    end
+
+    # Explicitly requested chunking (a positive `chunk_size`, or `require_chunking`): the
+    # shared-temporary chunker. Eligibility is decided here; partition only after the ordinary
+    # wrapper and codegen transforms, so helpers share one emitted statement stream. Dense
+    # `Array` outputs of any dimension (a Jacobian matrix, say) are supported: the planner
+    # splits emitted statements, not the output.
     do_chunk = false
-    if chunk_size != 0 && can_chunk
+    if chunk_size > 0 || require_chunking
         threshold = chunk_size < 0 ? DEFAULT_CHUNK_THRESHOLD : chunk_size
-        do_chunk = length(SU.subset_ir(ir, expr)) > threshold
-        if do_chunk && output_type === nothing && opts.codegen.similarto === nothing
-            require_chunking && throw(ArgumentError("require_chunking: specify a plain Array container to chunk both function variants"))
+        # Only a function above the threshold needs splitting; a smaller one of any shape
+        # stays whole, also under `require_chunking`.
+        if _chunk_ir_size(ir, expr) > threshold
+            can_chunk = (expr isa Union{AbstractVector{SymbolicT}, Array{SymbolicT}}) &&
+                opts.codegen.iip_config == (true, true) && !wrap_delays &&
+                !create_bindings && isempty(compress_args) && isempty(extra_assignments) &&
+                pref === nothing && all(==(identity), opts.codegen.wrap_code) &&
+                (opts.codegen.outputidxs === nothing ||
+                    (opts.codegen.outputidxs isa AbstractVector{<:Integer} && length(opts.codegen.outputidxs) == length(expr))) &&
+                mkarray === nothing && _is_plain_array_type(output_type) &&
+                _is_plain_array_type(opts.codegen.similarto)
+            require_chunking && !can_chunk && throw(ArgumentError(
+                "require_chunking: a function above the chunking threshold has an unsupported output shape ($(typeof(expr))), container, indexing or code-generation options"))
+            do_chunk = can_chunk
+            if do_chunk && output_type === nothing && opts.codegen.similarto === nothing
+                require_chunking && throw(ArgumentError("require_chunking: specify a plain Array container to chunk both function variants"))
+            end
         end
     end
 

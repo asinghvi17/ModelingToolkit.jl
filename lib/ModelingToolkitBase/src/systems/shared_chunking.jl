@@ -922,11 +922,7 @@ function _shared_chunk_codegen(ir, expr, args, opts, target, real_type, strict::
     Code = SU.Code
     args = Symbolics.canonicalize_args(args, !opts.checkbounds)
     ir, expr = Code.apply_optimization_rules(ir, expr, opts.optimize)
-    real_type isa Type && isconcretetype(real_type) && isbitstype(real_type) && real_type <: Real ||
-        throw(ArgumentError("chunk_eltype must be a concrete isbits floating-point or dual type"))
-    base_type = real_type <: ForwardDiff.Dual ? ForwardDiff.valtype(real_type) : real_type
-    base_type in (Float16, Float32, Float64) ||
-        throw(ArgumentError("chunk_eltype must have a Float16, Float32 or Float64 base type"))
+    _check_chunk_options(1, real_type, false)
     result = Expr[]
     for iip in (false, true)
         if !iip && opts.similarto === nothing

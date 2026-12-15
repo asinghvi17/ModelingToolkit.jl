@@ -341,28 +341,28 @@ function generate_semiquadratic_functions(
 
     f1_iip = build_function_wrapper(
         sys, nothing, [Any[Symbolics.DEFAULT_OUTSYM, dvs]; ps; Any[iv]],
-        BuildFunctionWrapperOptions(;
+        BuildFunctionWrapperOptions(; MTKBase.chunk_kwargs(opts)...,
             u_arg = 2, p_start = 3, extra_assignments = f1_iip_ir,
             codegen_function_options = ConstructionBase.setproperties(opts.codegen, (; iip_config = (true, false)))
         )
     )[1]
     f2_iip = build_function_wrapper(
         sys, nothing, [Any[Symbolics.DEFAULT_OUTSYM, dvs]; ps; Any[iv]],
-        BuildFunctionWrapperOptions(;
+        BuildFunctionWrapperOptions(; MTKBase.chunk_kwargs(opts)...,
             u_arg = 2, p_start = 3, extra_assignments = f2_iip_ir,
             codegen_function_options = ConstructionBase.setproperties(opts.codegen, (; iip_config = (true, false)))
         )
     )[1]
     f1_oop = build_function_wrapper(
         sys, f1_expr, [Any[dvs]; ps; Any[iv]],
-        BuildFunctionWrapperOptions(;
+        BuildFunctionWrapperOptions(; MTKBase.chunk_kwargs(opts)...,
             u_arg = 1,
             codegen_function_options = ConstructionBase.setproperties(opts.codegen, (; iip_config = (true, false)))
         )
     )[1]
     f2_oop = build_function_wrapper(
         sys, f2_expr, [Any[dvs]; ps; Any[iv]],
-        BuildFunctionWrapperOptions(;
+        BuildFunctionWrapperOptions(; MTKBase.chunk_kwargs(opts)...,
             u_arg = 1,
             codegen_function_options = ConstructionBase.setproperties(opts.codegen, (; iip_config = (true, false)))
         )
@@ -535,14 +535,14 @@ function generate_semiquadratic_jacobian(
 
     j_iip, _ = build_function_wrapper(
         sys, nothing, [Any[Symbolics.DEFAULT_OUTSYM, dvs]; ps; Any[iv]],
-        BuildFunctionWrapperOptions(;
+        BuildFunctionWrapperOptions(; MTKBase.chunk_kwargs(opts)...,
             u_arg = 2, p_start = 3, extra_assignments = iip_ir,
             codegen_function_options = ConstructionBase.setproperties(opts.codegen, (; iip_config = (true, false)))
         )
     )
     j_oop, _ = build_function_wrapper(
         sys, oop_expr, [Any[dvs]; ps; Any[iv]],
-        BuildFunctionWrapperOptions(;
+        BuildFunctionWrapperOptions(; MTKBase.chunk_kwargs(opts)...,
             u_arg = 1,
             codegen_function_options = ConstructionBase.setproperties(opts.codegen, (; iip_config = (true, false)))
         )

@@ -54,6 +54,7 @@ function CacheWriter(
     fn, _ = build_function_wrapper(
         sys, body, [Any[SCC_EXPLICITFUN_CACHE_OUT]; solsyms; rps],
         BuildFunctionWrapperOptions(;
+            MTKBase.chunk_kwargs(opts)...,
             p_start = length(solsyms) + 2, p_end = length(rps) + length(solsyms) + 1,
             compress_args = [2:(length(solsyms) + 1)],
             codegen_function_options = ConstructionBase.setproperties(
@@ -571,6 +572,12 @@ function SCCNonlinearFunction{iip}(
         )
     end
     rps = reorder_parameters(subsys)
+    # The block's residual takes the chunking options of the problem's keywords, as the
+    # linear blocks above do through `LinearFunction`.
+    opts = GeneratedFunctionOptions(;
+        expression = Val{false}, wrap_gfw = Val{true}, eval_expression, eval_module,
+        MTKBase.chunk_options_from_kwargs(kwargs)...
+    )
 
     if MTKBase.has_any_homotopy(subsys)
         # This block carries Modelica `homotopy(actual, simplified)` nodes, so compile the
@@ -581,18 +588,12 @@ function SCCNonlinearFunction{iip}(
         shadow, λ = MTKBase.lower_homotopy(subsys)
         hf = MTKBase.generate_homotopy_residual(
             shadow, λ; expression = Val{false}, wrap_gfw = Val{true},
-            eval_expression, eval_module, cachesyms
+            eval_expression, eval_module, cachesyms, MTKBase.chunk_kwargs(opts, -1)...
         )
         return NonlinearFunction{iip, specialize}(hf; sys = subsys)
     end
 
-    f = generate_rhs(
-        subsys,
-        GeneratedFunctionOptions(;
-            expression = Val{false}, wrap_gfw = Val{true}, eval_expression, eval_module
-        );
-        cachesyms
-    )
+    f = generate_rhs(subsys, opts; cachesyms)
 
     return NonlinearFunction{iip, specialize}(f; sys = subsys)
 end
@@ -772,7 +773,10 @@ function SciMLBase.SCCNonlinearProblem{iip, specialize}(
                 explicitfuns,
                 CacheWriter(
                     sys, decomposition.cachetypes, cacheexprs, solsyms,
-                    GeneratedFunctionOptions(; eval_expression, eval_module)
+                    GeneratedFunctionOptions(;
+                        eval_expression, eval_module,
+                        MTKBase.chunk_options_from_kwargs(kwargs)...
+                    )
                 )
             )
         end

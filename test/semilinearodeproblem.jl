@@ -168,6 +168,19 @@ using ModelingToolkit: t_nounits as t, D_nounits as D
     nonlinear_val = nonlinear_fun(prob.u0, prob.p, 0.0)
     refsol = solve(prob, Vern9(); abstol = 1.0e-14, reltol = 1.0e-14)
 
+    @testset "Chunking options reach the semiquadratic builders" begin
+        kwargs = (; stiff_linear = true, stiff_quadratic = false, stiff_nonlinear = false)
+        prob0 = SemilinearODEProblem(sys, nothing, tspan; kwargs...)
+        prob1 = SemilinearODEProblem(sys, nothing, tspan; kwargs..., chunk_size = 1)
+        @test prob1.f.f1(prob1.u0, prob1.p, 0.0) == prob0.f.f1(prob0.u0, prob0.p, 0.0)
+        @test prob1.f.f2(prob1.u0, prob1.p, 0.0) == prob0.f.f2(prob0.u0, prob0.p, 0.0)
+        # These functions have output forms the shared planner cannot partition, so under
+        # `require_chunking` they throw rather than staying whole.
+        @test_throws ArgumentError SemilinearODEProblem(
+            sys, nothing, tspan; kwargs..., chunk_size = 1, require_chunking = true
+        )
+    end
+
     @testset "stiff_linear: $stiff_linear, stiff_quadratic: $stiff_quadratic, stiff_nonlinear: $stiff_nonlinear" for (
             stiff_linear, stiff_quadratic, stiff_nonlinear,
         ) in Iterators.product(

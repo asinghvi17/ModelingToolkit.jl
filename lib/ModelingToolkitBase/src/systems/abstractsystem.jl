@@ -398,7 +398,8 @@ SymbolicIndexingInterface.supports_tuple_observed(::AbstractSystem) = true
 
 function SymbolicIndexingInterface.observed(
         sys::AbstractSystem, sym; eval_expression = false, eval_module = @__MODULE__,
-        checkbounds = true, optimize = nothing,
+        checkbounds = true, optimize = nothing, chunk_size = nothing,
+        chunk_eltype = Float64, require_chunking = false,
     )
     if has_index_cache(sys) && (ic = get_index_cache(sys)) !== nothing
         if sym isa Symbol
@@ -428,6 +429,7 @@ function SymbolicIndexingInterface.observed(
         sys, sym,
         GeneratedFunctionOptions(;
             expression = Val{false}, eval_expression, eval_module,
+            chunk_size, chunk_eltype, require_chunking,
             codegen_function_options = Symbolics.CodegenFunctionOptions(; checkbounds, optimize)
         )
     )
@@ -2498,6 +2500,20 @@ struct ObservedFunctionCache{S, O}
     eval_module::Module
     checkbounds::Bool
     optimize::O
+    # The chunking options of the `GeneratedFunctionOptions` the cache was made from, used
+    # for the observed functions it builds (see `GeneratedFunctionOptions`).
+    chunk_size::Union{Nothing, Int}
+    chunk_eltype::Any
+    require_chunking::Bool
+end
+
+function ObservedFunctionCache(
+        sys, dict, steady_state, eval_expression, eval_module, checkbounds, optimize
+    )
+    return ObservedFunctionCache(
+        sys, dict, steady_state, eval_expression, eval_module, checkbounds, optimize,
+        nothing, Float64, false
+    )
 end
 
 # Constructors (taking a `GeneratedFunctionOptions` directly, and a backward-compatible
@@ -2514,7 +2530,8 @@ function Base.deepcopy_internal(ofc::ObservedFunctionCache, stackdict::IdDict)
     checkbounds = ofc.checkbounds
     optimize = ofc.optimize
     newofc = ObservedFunctionCache(
-        sys, dict, steady_state, eval_expression, eval_module, checkbounds, optimize
+        sys, dict, steady_state, eval_expression, eval_module, checkbounds, optimize,
+        ofc.chunk_size, ofc.chunk_eltype, ofc.require_chunking
     )
     stackdict[ofc] = newofc
     return newofc
@@ -2525,7 +2542,8 @@ function (ofc::ObservedFunctionCache)(obsvar, args...)
         SymbolicIndexingInterface.observed(
             ofc.sys, obsvar; eval_expression = ofc.eval_expression,
             eval_module = ofc.eval_module, checkbounds = ofc.checkbounds,
-            optimize = ofc.optimize
+            optimize = ofc.optimize, chunk_size = ofc.chunk_size,
+            chunk_eltype = ofc.chunk_eltype, require_chunking = ofc.require_chunking
         )
     end
     if ofc.steady_state
