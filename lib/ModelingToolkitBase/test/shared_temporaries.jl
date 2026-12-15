@@ -505,6 +505,10 @@ end
 
 @testset "cache allocator matrices are concrete and allocation free" begin
     w = MTKB.DiffCacheAllocatorAPIWrapper(MTKB.DiffCache(zeros(6)))
+    # the parametric one-argument constructor is still available
+    w2 = MTKB.DiffCacheAllocatorAPIWrapper{Float64}(MTKB.DiffCache(zeros(6)))
+    @test w2 isa MTKB.DiffCacheAllocatorAPIWrapper{Float64}
+    @test w2(1.0, (2, 3)) isa Matrix{Float64} && w2(1.0, (2, 3)) === w2(1.0, (2, 3))
     alloc(w::W, r, sz) where {W} = @allocated w(r, sz)
     A = w(1.0, (2, 3))
     @test A isa Matrix{Float64}

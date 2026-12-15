@@ -1186,6 +1186,9 @@ struct DiffCacheAllocatorAPIWrapper{T}
 end
 
 DiffCacheAllocatorAPIWrapper(cache::DiffCache{Vector{T}, Vector{T}}) where {T} =
+    DiffCacheAllocatorAPIWrapper{T}(cache)
+# The one-argument parametric constructor, as before the kept matrix was added.
+DiffCacheAllocatorAPIWrapper{T}(cache::DiffCache{Vector{T}, Vector{T}}) where {T} =
     DiffCacheAllocatorAPIWrapper{T}(cache, Ref(Matrix{T}(undef, 0, 0)))
 
 DiffCacheAllocatorAPIWrapper{T}(dcapiw::DiffCacheAllocatorAPIWrapper{T}) where {T} = dcapiw
