@@ -4,6 +4,7 @@ using ModelingToolkitBase: homotopy, has_any_homotopy, get_nonlinear_problem_typ
 using SciMLBase
 using NonlinearSolve   # HomotopySweep (re-exported) + inner nonlinear solvers
 using Test
+import ModelingToolkitBase as MTKB
 
 @testset "direct HomotopyProblem(sys, op): construction + residual endpoints" begin
     @variables y
@@ -102,4 +103,27 @@ end
     sol = solve(prob)
     @test sol[y] ≈ 3.0 atol = 1.0e-6
     @test sol[z] ≈ -2.0 atol = 1.0e-6
+end
+
+@testset "HomotopyProblem forwards the chunking options to the swept residual" begin
+    m = 12
+    @variables z[1:m] [irreducible = true]
+    @mtkcompile csys = System(
+        [0 ~ homotopy(z[i]^3 + z[i] - sin(z[mod1(i + 1, m)]) - 1, z[i] - 0.5) for i in 1:m]
+    )
+    op = collect(z) .=> 0.3
+    hp0 = HomotopyProblem(csys, op)
+    hp1 = HomotopyProblem(csys, op; chunk_size = 1, require_chunking = true)
+    # the residual that is solved is chunked only when asked
+    @test !(hp0.f.f.f_iip isa MTKB.SharedChunkFunction)
+    @test hp1.f.f.f_iip isa MTKB.SharedChunkFunction
+    for λ in (0.0, 0.5, 1.0)
+        r0, r1 = similar(hp0.u0), similar(hp1.u0)
+        hp0.f(r0, hp0.u0, hp0.p, λ)
+        hp1.f(r1, hp1.u0, hp1.p, λ)
+        @test r1 == r0
+    end
+    sol0, sol1 = solve(hp0), solve(hp1)
+    @test SciMLBase.successful_retcode(sol1)
+    @test sol1.u == sol0.u
 end

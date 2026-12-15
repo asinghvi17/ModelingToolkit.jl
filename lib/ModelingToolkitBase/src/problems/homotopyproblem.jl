@@ -73,8 +73,11 @@ be wrong mid-sweep.
     # jacobian, and sparsity are deliberately not carried (the latter two encode
     # the `λ = 1` system and would be wrong mid-sweep).
     shadow, λ = lower_homotopy(sys)
+    # The residual that is solved takes the problem's chunking options, as the standard
+    # residual built above does.
     hf = generate_homotopy_residual(
-        shadow, λ; eval_expression, eval_module, checkbounds, cse
+        shadow, λ; eval_expression, eval_module, checkbounds, cse,
+        chunk_options_from_kwargs(kwargs)...
     )
     swept_f = SciMLBase.NonlinearFunction{_iip}(
         hf; sys = f.sys, observed = f.observed, resid_prototype = f.resid_prototype
