@@ -387,6 +387,18 @@ struct ChunkTestBufferAllocator end
 (a::ChunkTestBufferAllocator)(reference) = Base.Fix1(a, reference)
 (a::ChunkTestBufferAllocator)(reference, sz::NTuple{N, Int}) where {N} = zeros(typeof(reference), sz)
 
+# Array storage that is not an `Array` underneath (as GPU or static arrays), and an allocator of it.
+struct ChunkTestOpaqueArray{T, N} <: AbstractArray{T, N}
+    data::Array{T, N}
+end
+Base.size(a::ChunkTestOpaqueArray) = size(a.data)
+Base.getindex(a::ChunkTestOpaqueArray, i::Int...) = a.data[i...]
+Base.setindex!(a::ChunkTestOpaqueArray, v, i::Int...) = (a.data[i...] = v)
+struct ChunkTestOpaqueAllocator end
+(a::ChunkTestOpaqueAllocator)(reference) = Base.Fix1(a, reference)
+(a::ChunkTestOpaqueAllocator)(reference, sz::NTuple{N, Int}) where {N} =
+    ChunkTestOpaqueArray(zeros(typeof(reference), sz))
+
 @testset "allocated buffers keep the allocator's element type across chunk cuts" begin
     n = 60
     syms = [Symbol("##cse#", i) for i in 1:n]
@@ -418,6 +430,70 @@ struct ChunkTestBufferAllocator end
     statements = MTKB._chunk_flatten!(Any[], fn.args[2])
     push!(statements, :(local idx = copy(ix)), :(local val = $fixed(u)))
     @test MTKB._chunk_allocated_buffers(statements) == Set([buffer, :filled])
+end
+
+@testset "cache allocator buffers cross chunk cuts under AD" begin
+    # MTK's own cache allocator: for a dual reference `get_tmp` returns a
+    # reinterpreted view of the cache's dual storage, not a dense Array. As in
+    # ModelingToolkitTearing, every temporary has its own cache.
+    n = 60
+    syms = [Symbol("##cse#", i) for i in 1:n]
+    alloc, fixed = Symbol("##cse#alloc"), Symbol("##cse#fixed")
+    alloc2, fixed2 = Symbol("##cse#alloc2"), Symbol("##cse#fixed2")
+    zeroed, buffer = Symbol("##cse#zeroed"), Symbol("##cse#buffer")
+    zero_alloc = MTKB.SU.Code.get_allocator_and_fill_zero!
+    fillfn = MTKB.SU.Code.fill_arr!
+    body = Any[Expr(:local, Expr(:(=), alloc, :(p.alloc))),
+        Expr(:local, Expr(:(=), alloc2, :(p.alloc2))),
+        :(local $fixed = $alloc(u[1])), :(local $fixed2 = $alloc2(u[1])),
+        :(local $zeroed = $zero_alloc($fixed, (2, 2))),
+        :(local $buffer = $fixed2((4,))),
+        :(filled = $fillfn($buffer, Val((4,)), u[1], 2, u[2], 0)),
+        :($zeroed[1, 2] = u[2]),
+        :(local $(syms[1]) = sin(u[1]))]
+    append!(body, [:(local $(syms[i]) = sin($(syms[i - 1])) + u[2]) for i in 2:n])
+    append!(body, [:(out[1] = $zeroed[1, 2] + $zeroed[2, 1] + $(syms[end])),
+        :(out[2] = filled[3] * $buffer[2]), :out])
+    fn = Expr(:function, Expr(:tuple, :out, :u, :p), Expr(:block, body...))
+    types = Dict{Symbol, Any}(s => Real for s in syms)
+    types[alloc] = types[alloc2] = MTKB.SU.FnType{Tuple, Any, Any}
+    types[zeroed] = Matrix{Real}
+    types[buffer] = types[:filled] = Vector{Int64}
+    ex = MTKB._shared_chunk_expr(fn, types, 10, Float64, false, true)
+    @test MTKB._is_shared_chunk_expr(ex)
+    # Only the two allocations take a dense buffer, in the chunked function alone.
+    statements = MTKB._chunk_flatten!(Any[], fn.args[2])
+    @test MTKB._chunk_allocations(statements) == Set([zeroed, buffer])
+    count_dense(x) = x === MTKB._chunk_dense_buffer ? 1 :
+        x isa Expr ? sum(count_dense, x.args; init = 0) : 0
+    @test count_dense(ex) == 2 && count_dense(fn) == 0
+    candidate, reference = MTKB.eval_or_rgf(ex), MTKB.eval_or_rgf(fn)
+    wrapper(n) = MTKB.DiffCacheAllocatorAPIWrapper(MTKB.DiffCache(zeros(n)))
+    cache() = (; alloc = wrapper(4), alloc2 = wrapper(4))
+    for u in ([0.2, 0.3], ForwardDiff.Dual.([0.2, 0.3], (1.0, 0.5)))
+        p, q = cache(), cache()
+        # The allocator itself is unchanged: a view of the dual storage under AD.
+        @test (p.alloc(u[1], (2, 2)) isa Array) == (eltype(u) === Float64)
+        actual, expected = similar(u), similar(u)
+        Base.invokelatest(candidate, actual, u, p)
+        Base.invokelatest(reference, expected, u, q)
+        @test isequal(actual, expected)
+        # The scalar path keeps writing into the caches themselves, without a copy.
+        if eltype(u) === Float64
+            @test MTKB.get_tmp(p.alloc.cache, 0.0) == MTKB.get_tmp(q.alloc.cache, 0.0)
+            @test MTKB.get_tmp(p.alloc2.cache, 0.0) == MTKB.get_tmp(q.alloc2.cache, 0.0) == [0.2, 2, 0.3, 0]
+        end
+    end
+    # A view of an Array is copied; storage without an Array underneath is an error,
+    # never a copy that the function's writes would silently miss.
+    v = view(zeros(4), 1:2)
+    @test MTKB._chunk_dense_buffer(v) isa Vector{Float64}
+    a = zeros(3)
+    @test MTKB._chunk_dense_buffer(a) === a
+    opaque = ChunkTestOpaqueArray(zeros(2))
+    @test_throws ArgumentError MTKB._chunk_dense_buffer(opaque)
+    p = (; alloc = ChunkTestOpaqueAllocator(), alloc2 = ChunkTestOpaqueAllocator())
+    @test_throws ArgumentError Base.invokelatest(candidate, zeros(2), [0.2, 0.3], p)
 end
 
 @testset "scratch accessors never constant-propagate their slot" begin

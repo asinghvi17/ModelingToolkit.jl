@@ -217,6 +217,62 @@ function _chunk_allocated_buffers(statements)
     return allocated
 end
 
+_chunk_is_zero_alloc(f) = f === SU.Code.get_allocator_and_fill_zero! ||
+    f === GlobalRef(SU.Code, :get_allocator_and_fill_zero!)
+
+# The statements that take a new buffer from an allocator: `allocator(reference)(size)`
+# and its zero-filled form, `get_allocator_and_fill_zero!(allocator(reference), size)`.
+function _chunk_allocations(statements)
+    curried = Set{Symbol}()
+    allocations = Set{Symbol}()
+    for stmt in statements
+        asg = _chunk_assignment(stmt)
+        asg === nothing && continue
+        lhs, rhs = asg.args
+        Meta.isexpr(rhs, :call) || continue
+        f = rhs.args[1]
+        if f isa Symbol && length(rhs.args) == 2 && !_chunk_size_literal(rhs.args[2])
+            push!(curried, lhs)
+        elseif f isa Symbol && f in curried && length(rhs.args) == 2 && _chunk_size_literal(rhs.args[2])
+            push!(allocations, lhs)
+        elseif _chunk_is_zero_alloc(f) && length(rhs.args) == 3 && rhs.args[2] in curried
+            push!(allocations, lhs)
+        end
+    end
+    return allocations
+end
+
+# Chunk helpers pass arrays through scratch that holds dense `Array`s only, but MTK's cache
+# allocator (`DiffCacheAllocatorAPIWrapper`) returns, for a dual reference, a reinterpreted view
+# of its dual storage (its own dense buffer for a scalar one). A chunked function therefore
+# takes each allocator buffer as a dense `Array` (`_chunk_dense_buffers`): an `Array` as it is,
+# and a view of one as a copy of it. Every later use in the function names that copy, and an
+# allocation's contents are undefined until the function writes them (the zero-filled form is
+# copied zeroed), so the function computes the same values; the cache's own storage is scratch
+# that nothing reads after the call. Storage that is not an `Array` underneath (GPU or static
+# arrays) has no dense copy the rest of the function could use, and is an error. Unchunked
+# functions, and every other user of the allocator, keep the allocator's buffer as it is.
+@inline _chunk_dense_buffer(x::Array) = x
+@inline function _chunk_dense_buffer(x::AbstractArray)
+    _chunk_array_backed(x) || throw(ArgumentError(LazyString(
+        "a chunked function needs allocator buffers stored in a dense Array; got ", typeof(x))))
+    return Array(x)
+end
+_chunk_array_backed(x::Array) = true
+_chunk_array_backed(x::Union{Base.ReinterpretArray, Base.ReshapedArray, SubArray}) =
+    _chunk_array_backed(parent(x))
+_chunk_array_backed(x) = false
+
+function _chunk_dense_buffers(statements, allocations)
+    isempty(allocations) && return statements
+    return map(statements) do stmt
+        asg = _chunk_assignment(stmt)
+        asg !== nothing && asg.args[1] in allocations || return stmt
+        dense = Expr(:(=), asg.args[1], Expr(:call, _chunk_dense_buffer, asg.args[2]))
+        return Meta.isexpr(stmt, :local) ? Expr(:local, dense) : dense
+    end
+end
+
 # Identify legal cuts using definition/last-use intervals. Unknown types, views,
 # non-isbits objects and codegen's miscellaneous locals stay in one helper.
 # This also leaves nested conditionals, loops and array kernels entirely intact.
@@ -571,6 +627,8 @@ function _shared_chunk_expr(fn, types, target, real_type, suppress_bounds::Bool=
     length(plan.ranges) > 1 || return fn
     strict && any(r -> length(r) > target, plan.ranges) && throw(ArgumentError(
         "require_chunking: an opaque live interval exceeds chunk_size; no bounded partition is supported"))
+    # Only the helpers' statements: the wrapper's bindings reach the helpers as they are.
+    filtered = _chunk_dense_buffers(filtered, _chunk_allocations([prologue; filtered]))
     used_bindings = Set{Symbol}()
     foreach(reads -> union!(used_bindings, reads), plan.reads)
     filter!(arg -> arg in used_bindings, prologue_args)
