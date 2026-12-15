@@ -791,6 +791,11 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   A chunked in-place function writes each helper's slice directly into `out`, so enabling this
   requires that `out` does not alias any input (an unchunked function happens to tolerate this
   only incidentally).
+- `require_chunking`: Fail with `ArgumentError` if the requested chunking is unsupported,
+  or a function above the threshold cannot be split. Small supported functions need no
+  helpers. This does not impose a strict maximum helper size: an individual output may
+  exceed the target. To require both variants to be chunked, specify a plain `Array`
+  container via `output_type` or `similarto`. Defaults to `false`.
 - `codegen_function_options`: A [`Symbolics.CodegenFunctionOptions`](@ref) holding the
   code-generation options forwarded to `codegen_function`. `build_function_wrapper` reads
   `wrap_code` and `optimize` from it and writes the transformed values back (the composed
@@ -817,6 +822,7 @@ struct BuildFunctionWrapperOptions
     extra_assignments::Vector{Assignment}
     n_param_buffers::Union{Nothing, Int}
     chunk_size::Int
+    require_chunking::Bool
     codegen::Symbolics.CodegenFunctionOptions
 end
 
@@ -826,7 +832,7 @@ function BuildFunctionWrapperOptions(;
         histfn = DDE_HISTORY_FUN, histfn_symbolic = histfn,
         create_bindings = false, output_type = nothing, mkarray = nothing,
         wrap_mtkparameters = true, extra_assignments = Assignment[],
-        n_param_buffers = nothing, chunk_size::Integer = 0,
+        n_param_buffers = nothing, chunk_size::Integer = 0, require_chunking::Bool = false,
         codegen_function_options::Symbolics.CodegenFunctionOptions = Symbolics.CodegenFunctionOptions()
     )
     # The constructor only accepts valid `build_function_wrapper` options; there is no
@@ -835,10 +841,11 @@ function BuildFunctionWrapperOptions(;
     # `wrap_code`/`optimize` from it and writes the transformed values back before calling
     # `codegen_function`). The backwards-compatible keyword form of `build_function_wrapper`
     # is responsible for assembling that `CodegenFunctionOptions` from loose keywords.
+    require_chunking && chunk_size == 0 && throw(ArgumentError("require_chunking needs a nonzero chunk_size"))
     return BuildFunctionWrapperOptions(
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
-        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size,
+        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size, require_chunking,
         codegen_function_options
     )
 end
@@ -861,7 +868,8 @@ Base.@nospecializeinfer function build_function_wrapper(
         wrap_code = (identity, identity),
         create_bindings = false, @nospecialize(output_type::Union{Nothing, Type} = nothing), mkarray = nothing,
         wrap_mtkparameters = true, extra_assignments = Assignment[],
-        n_param_buffers::Int = -1, optimize = nothing, @nospecialize(kwargs...)
+        n_param_buffers::Int = -1, chunk_size::Integer = 0, require_chunking::Bool = false,
+        optimize = nothing, @nospecialize(kwargs...)
     )
     # Thin, backwards-compatible keyword entry point: bundle the options into a single
     # `BuildFunctionWrapperOptions` (computing the `sys`-dependent defaults here, where
@@ -874,7 +882,7 @@ Base.@nospecializeinfer function build_function_wrapper(
     opts = BuildFunctionWrapperOptions(;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
-        wrap_mtkparameters, extra_assignments, n_param_buffers,
+        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size, require_chunking,
         codegen_function_options = Symbolics.CodegenFunctionOptions(; wrap_code, optimize, kwargs...)
     )
     return build_function_wrapper(sys, expr, collect(Any, args), opts)
@@ -965,9 +973,10 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     for range in chunk_ranges
         helper_opts = setproperties(
             opts, (;
-                chunk_size = 0,
+                chunk_size = 0, require_chunking = false,
                 codegen = setproperties(
-                    opts.codegen, (; outputidxs = collect(range), iip_config = helper_iip_config)
+                    opts.codegen, (; outputidxs = opts.codegen.outputidxs === nothing ? collect(range) : opts.codegen.outputidxs[range],
+                        iip_config = helper_iip_config)
                 ),
             )
         )
@@ -982,7 +991,7 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
     else
         whole_opts = setproperties(
             opts, (;
-                chunk_size = 0,
+                chunk_size = 0, require_chunking = false,
                 codegen = setproperties(opts.codegen, (; iip_config = (true, false))),
             )
         )
@@ -1011,7 +1020,7 @@ Base.@nospecializeinfer function build_function_wrapper(
     (;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn_symbolic, create_bindings, output_type, mkarray, wrap_mtkparameters,
-        extra_assignments, n_param_buffers, chunk_size,
+        extra_assignments, n_param_buffers, chunk_size, require_chunking,
     ) = opts
     orig_args = args
     # Resolve the `sys`/`args`-dependent defaults (left as `nothing` when constructing the
@@ -1079,16 +1088,27 @@ Base.@nospecializeinfer function build_function_wrapper(
     # A very large function is split into helpers that each fill a slice of the output, decided
     # here from the reachable statements, before any of the work below is done on the whole
     # function. The chunked in-place function requires that `out` does not alias any input.
-    if chunk_size != 0 && opts.codegen.iip_config == (true, true) && !wrap_delays &&
-            !create_bindings && isempty(compress_args) && isempty(extra_assignments) &&
-            pref === nothing &&
-            all(==(identity), opts.codegen.wrap_code) && opts.codegen.outputidxs === nothing &&
-            mkarray === nothing && _is_plain_array_type(output_type) &&
-            _is_plain_array_type(opts.codegen.similarto)
+    can_chunk = (expr isa AbstractVector{SymbolicT} || (expr isa AbstractVector && isempty(expr))) && opts.codegen.iip_config == (true, true) && !wrap_delays &&
+        !create_bindings && isempty(compress_args) && isempty(extra_assignments) &&
+        pref === nothing && all(==(identity), opts.codegen.wrap_code) &&
+        (opts.codegen.outputidxs === nothing ||
+            (opts.codegen.outputidxs isa AbstractVector{<:Integer} && length(opts.codegen.outputidxs) == length(expr))) &&
+        mkarray === nothing && _is_plain_array_type(output_type) &&
+        _is_plain_array_type(opts.codegen.similarto)
+    require_chunking && !can_chunk && throw(ArgumentError(
+        "require_chunking: unsupported output shape ($(typeof(expr))), container, indexing or code-generation options"))
+    if chunk_size != 0 && can_chunk
         chunk_ranges = _chunk_ranges(ir, expr, chunk_size)
         if chunk_ranges !== nothing
+            require_chunking && output_type === nothing && opts.codegen.similarto === nothing &&
+                throw(ArgumentError("require_chunking: specify a plain Array container to chunk both function variants"))
             chunked = _build_chunked(sys, expr, orig_args, opts, chunk_ranges)
             chunked === nothing || return chunked
+            require_chunking && throw(ArgumentError("require_chunking: helper signatures cannot be combined"))
+        elseif require_chunking && !isempty(expr)
+            threshold = chunk_size < 0 ? DEFAULT_CHUNK_THRESHOLD : chunk_size
+            length(SU.subset_ir(ir, expr)) > threshold && throw(ArgumentError(
+                "require_chunking: the existing planner cannot split this output, or automatic mode declined duplication"))
         end
     end
 
