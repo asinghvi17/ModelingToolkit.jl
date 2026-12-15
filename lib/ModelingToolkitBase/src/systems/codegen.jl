@@ -276,7 +276,7 @@ function generate_rhs(
         sys::System, opts::GeneratedFunctionOptions;
         implicit_dae::Bool = false, scalar::Bool = false,
         override_discrete::Bool = false, cachesyms = nothing, extra_args::Tuple = (),
-        chunk_size::Integer = -1, require_chunking::Bool = false
+        chunk_size::Integer = -1, chunk_eltype = Float64, require_chunking::Bool = false
     )
     require_chunking && chunk_size == 0 && Base.throw(ArgumentError("require_chunking needs a nonzero chunk_size"))
     (; eval_expression, eval_module, compiler_options) = opts
@@ -417,7 +417,7 @@ function generate_rhs(
     res = build_function_wrapper(
         sys, rhss, collect(Any, args), BuildFunctionWrapperOptions(;
             p_start, extra_assignments, u_arg, n_param_buffers, p_end_kw...,
-            chunk_size, require_chunking, codegen_function_options = codegen_opts
+            chunk_size, chunk_eltype, require_chunking, codegen_function_options = codegen_opts
         )
     )
     nargs = length(args) - length(p) + 1
@@ -554,7 +554,7 @@ All other keyword arguments are forwarded to [`build_function_wrapper`](@ref).
 function generate_jacobian(
         sys::System, opts::GeneratedFunctionOptions;
         simplify::Bool = false, sparse::Bool = false,
-        chunk_size::Integer = 0, require_chunking::Bool = false
+        chunk_size::Integer = 0, chunk_eltype = Float64, require_chunking::Bool = false
     )
     require_chunking && chunk_size == 0 && Base.throw(ArgumentError("require_chunking needs a nonzero chunk_size"))
     (; eval_expression, eval_module, compiler_options) = opts
@@ -581,7 +581,7 @@ function generate_jacobian(
     end
     res = build_function_wrapper(
         sys, jac, collect(Any, args), BuildFunctionWrapperOptions(;
-            u_arg = 1, chunk_size, require_chunking,
+            u_arg = 1, chunk_size, chunk_eltype, require_chunking,
             codegen_function_options = setproperties(opts.codegen, (; wrap_code))
         )
     )
@@ -618,7 +618,7 @@ All other keyword arguments are forwarded to [`build_function_wrapper`](@ref).
 """
 function generate_tgrad(
         sys::System, opts::GeneratedFunctionOptions; simplify::Bool = false,
-        chunk_size::Integer = 0, require_chunking::Bool = false
+        chunk_size::Integer = 0, chunk_eltype = Float64, require_chunking::Bool = false
     )
     require_chunking && chunk_size == 0 && Base.throw(ArgumentError("require_chunking needs a nonzero chunk_size"))
     (; eval_expression, eval_module, compiler_options) = opts
@@ -632,7 +632,7 @@ function generate_tgrad(
         sys, tgrad,
         [Any[dvs]; p; Any[get_iv(sys)]],
         BuildFunctionWrapperOptions(;
-            u_arg = 1, chunk_size, require_chunking,
+            u_arg = 1, chunk_size, chunk_eltype, require_chunking,
             codegen_function_options = opts.codegen
         )
     )
@@ -2137,7 +2137,7 @@ Base.@nospecializeinfer function build_explicit_observed_function(
         throw = true,
         wrap_delays = is_dde(sys) && !param_only,
         force_time_independent = false,
-        chunk_size::Integer = 0, require_chunking::Bool = false
+        chunk_size::Integer = 0, chunk_eltype = Float64, require_chunking::Bool = false
     )
     require_chunking && chunk_size == 0 && Base.throw(ArgumentError("require_chunking needs a nonzero chunk_size"))
     (; eval_expression, eval_module, compiler_options) = opts
@@ -2264,7 +2264,7 @@ Base.@nospecializeinfer function build_explicit_observed_function(
     p_end = length(dvs) + length(inputs) + length(rps)
     fns = build_function_wrapper(
         sys, ts, collect(Any, args), BuildFunctionWrapperOptions(;
-            p_start, p_end, chunk_size, require_chunking,
+            p_start, p_end, chunk_size, chunk_eltype, require_chunking,
             output_type, wrap_delays, codegen_function_options = opts.codegen
         )
     )::NTuple{2, Expr}

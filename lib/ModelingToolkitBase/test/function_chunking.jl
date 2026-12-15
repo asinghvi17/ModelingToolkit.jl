@@ -24,14 +24,9 @@ end
 
 run_expr(ex, args...) = Base.invokelatest(eval(ex), args...)
 
-# The helper calls of a combined function: the statements of an in-place one, the arguments of
-# the `vcat` of an out-of-place one.
+# Count nested helper functions independently of the stateful callable constructor.
 is_helper_call(a) = Meta.isexpr(a, :call) && Meta.isexpr(a.args[1], :function)
-function count_helpers(ex)
-    calls = filter(a -> a isa Expr, ex.args[2].args)
-    vcats = filter(a -> Meta.isexpr(a, :call) && a.args[1] === :vcat, calls)
-    return count(is_helper_call, calls) + sum(c -> count(is_helper_call, c.args), vcats; init = 0)
-end
+count_helpers(ex) = ex isa Expr ? Int(is_helper_call(ex)) + sum(count_helpers, ex.args; init=0) : 0
 expect_chunked(ex) = count_helpers(ex) > 1
 
 n = 200
@@ -74,7 +69,7 @@ end
     @test count_helpers(build_rhs(sys, first(rhss); chunk_size = 1)[2]) == 0
 end
 
-@testset "automatic mode declines when helpers would recompute shared work" begin
+@testset "small shared expressions split without duplicated dependency cones" begin
     # every output reads the same large subexpression, so the helpers would each redo it
     @variables y(t)[1:20]
     @parameters kk
@@ -83,8 +78,7 @@ end
     sys2 = mtkcompile(System(eqs, t; name = :shared))
     rhss2 = [eq.rhs for eq in equations(sys2)]
     @test expect_chunked(build_rhs(sys2, rhss2; chunk_size = 20)[2])
-    ir = MTKB.SU.subset_ir(MTKB.get_irstructure(sys2), rhss2)
-    @test MTKB._chunk_ranges(ir, rhss2, -1) === nothing
+    @test !expect_chunked(build_rhs(sys2, rhss2; chunk_size = -1)[2])
 end
 
 @testset "automatic mode splits a large ODE right-hand side" begin
@@ -92,15 +86,18 @@ end
     bigsys = ring_system(nbig; name = :bigring)
     ubig = rand(nbig)
     pbig = MTKB.MTKParameters(bigsys, [only(parameters(bigsys)) => 0.7])
-    ir = MTKB.SU.subset_ir(MTKB.get_irstructure(bigsys), [eq.rhs for eq in equations(bigsys)])
-    @test length(ir) > MTKB.DEFAULT_CHUNK_THRESHOLD
     big_rhss = [eq.rhs for eq in equations(bigsys)]
+    # Populate the public builder's IR before inspecting it; mtkcompile need not
+    # have generated this RHS yet.
+    reference_pair = build_rhs(bigsys, big_rhss)
+    ir = MTKB.SU.subset_ir(MTKB.get_irstructure(bigsys), big_rhss)
+    @test length(ir) > MTKB.DEFAULT_CHUNK_THRESHOLD
     # generic build_function_wrapper callers are not chunked by default
-    @test count_helpers(build_rhs(bigsys, big_rhss)[2]) == 0
+    @test count_helpers(reference_pair[2]) == 0
     expr_oop, expr_iip = MTKB.generate_rhs(bigsys, MTKB.GeneratedFunctionOptions(; expression = Val{true}))
     @test expect_chunked(expr_iip)
     expected = zeros(nbig)
-    run_expr(build_rhs(bigsys, big_rhss)[2], expected, ubig, pbig, 0.0)
+    run_expr(reference_pair[2], expected, ubig, pbig, 0.0)
     du = zeros(nbig)
     run_expr(expr_iip, du, ubig, pbig, 0.0)
     @test du == expected
@@ -115,36 +112,30 @@ end
     ring = mtkcompile(System([D(y[i]) ~ y[mod1(i + 1, 4)]^2 for i in 1:4], t; name = :small))
     ring_rhss = [eq.rhs for eq in equations(ring)]
     ring_p = MTKB.MTKParameters(ring, [])
+    input = [1.0, 2.0, 3.0, 4.0]
+    # Compilation may permute unknowns/equations. Compare snapshot aliasing with
+    # the same compiled system's separate-buffer evaluation, not a presumed order.
+    expected_ring = zeros(4)
+    run_expr(build_rhs(ring, ring_rhss; chunk_size=0)[2], expected_ring,
+        copy(input), ring_p, 0.0)
     for kwargs in ((;), (; chunk_size = 0))
         iip = build_rhs(ring, ring_rhss; kwargs...)[2]
-        buffer = [1.0, 2.0, 3.0, 4.0]
+        buffer = copy(input)
         @test run_expr(iip, buffer, buffer, ring_p, 0.0) === buffer
-        @test buffer == [4.0, 9.0, 16.0, 1.0]
+        @test buffer == expected_ring
     end
     chunked = build_rhs(ring, ring_rhss; chunk_size = 1)[2]
     @test expect_chunked(chunked)
     out = zeros(4)
-    @test run_expr(chunked, out, [1.0, 2.0, 3.0, 4.0], ring_p, 0.0) === out
-    @test out == [4.0, 9.0, 16.0, 1.0]
+    @test run_expr(chunked, out, input, ring_p, 0.0) === out
+    @test out == expected_ring
 end
 
-@testset "chunk sizes are the statements reachable from each slice" begin
-    full_ir = MTKB.get_irstructure(sys)
-    reachable(r) = length(MTKB.SU.subset_ir(full_ir, rhss[r]))
-    total = reachable(1:n)
-    for target in (150, 300, 1000)
-        ranges = MTKB._chunk_ranges(full_ir, rhss, target)
-        @test ranges !== nothing
-        @test reduce(vcat, collect.(ranges)) == 1:n
-        # a slice is closed as soon as it reaches the target, and not before
-        @test all(r -> reachable(r) >= target, ranges[1:(end - 1)])
-        @test all(r -> reachable(first(r):(last(r) - 1)) < target, ranges[1:(end - 1)])
-    end
-    # the unrelated statements of a shared IR do not affect the sizes
-    subset_ir = MTKB.SU.subset_ir(full_ir, rhss)
-    @test MTKB._chunk_ranges(subset_ir, rhss, 300) == MTKB._chunk_ranges(full_ir, rhss, 300)
-    @test MTKB._chunk_ranges(full_ir, rhss, total) === nothing
-    @test MTKB._chunk_ranges(full_ir, rhss, 0) === nothing
+@testset "statement partitions retain opaque lifetimes" begin
+    statements = Any[:(a = [x]), :(b = sin(x)), :(c = b + x), :(out[1] = a[1] + c), :out]
+    plan = MTKB._shared_chunk_plan(statements, Dict(:b=>Real, :c=>Real), 1)
+    @test first(plan.ranges) == 1:4
+    @test reduce(vcat, collect.(plan.ranges)) == eachindex(statements)
 end
 
 @testset "non-Array output types are not chunked" begin
@@ -193,6 +184,6 @@ end
     du = zeros(n)
     run_expr(iip, du, lu, p, 0.0)
     @test du == reference
-    # an explicit plain Array type is still `vcat`ed
+    # an explicit plain Array type still chunks both variants
     @test count_helpers(build_rhs(sys, rhss; chunk_size = 1, output_type = Array)[1]) > 1
 end

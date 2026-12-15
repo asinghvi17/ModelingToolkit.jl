@@ -1,0 +1,676 @@
+using ModelingToolkitBase, ForwardDiff, Serialization, Test
+using ModelingToolkitBase: t_nounits as t, D_nounits as D
+import ModelingToolkitBase as MTKB
+
+function warmed_allocations(f::F, out, args...) where {F}
+    f(out, args...)
+    @allocated f(out, args...)
+end
+
+@testset "one shared CPU DAG and owned typed scratch" begin
+    @variables x(t)[1:32]
+    sys = mtkcompile(System([D(x[i]) ~ x[i] for i in 1:32], t; name=:shared_scratch))
+    acc = sum(x)
+    for i in 1:400
+        acc = sin(acc + x[mod1(i, 32)])
+    end
+    values = MTKB.SU.unwrap.([acc + x[i] for i in 1:32])
+    args = Any[MTKB.flat_unknowns(sys), MTKB.reorder_parameters(sys)..., t]
+    baseline = MTKB.build_function_wrapper(sys, values, args...; output_type=Array)
+    p = MTKB.MTKParameters(sys, [])
+    u = collect(range(-0.3,0.5;length=32))
+    states = (u, Float32.(u), [ForwardDiff.Dual(v,(1.0,-0.5)) for v in u])
+    for state in states
+        pair = MTKB.build_function_wrapper(sys, values, args...;
+            chunk_size=200, chunk_eltype=eltype(state), require_chunking=true, output_type=Array)
+        @test all(MTKB._is_shared_chunk_expr, pair)
+        if eltype(state) === Float64
+            candidate=MTKB.eval_or_rgf(pair[1]); reference=MTKB.eval_or_rgf(baseline[1])
+            @test isequal(ForwardDiff.jacobian(x->candidate(x,p,0.0),state),
+                ForwardDiff.jacobian(x->reference(x,p,0.0),state))
+        end
+        @test ncodeunits(string(pair)) <= 1.3 * ncodeunits(string(baseline))
+        for i in 1:2
+            f = MTKB.eval_or_rgf(pair[i])
+            reference = MTKB.eval_or_rgf(baseline[i])
+            io = IOBuffer(); serialize(io,f); seekstart(io); restored=deserialize(io)
+            @test restored.scratch.real !== f.scratch.real
+            @test deepcopy(f).scratch.real !== f.scratch.real
+            @test eltype(f.scratch.real) === (eltype(state) <: ForwardDiff.Dual ? Float64 : eltype(state))
+            fill!(restored.scratch.real, eltype(restored.scratch.real)(NaN))
+            if i == 1
+                @test isequal(Base.invokelatest(restored,state,p,0.0),
+                    Base.invokelatest(reference,state,p,0.0))
+            else
+                a,b = similar(state),similar(state)
+                Base.invokelatest(reference,a,state,p,0.0)
+                @test Base.invokelatest(restored,b,state,p,0.0) === b
+                @test isequal(a,b)
+                @test Base.invokelatest(warmed_allocations,restored,b,state,p,0.0) == 0
+            end
+        end
+    end
+    @test_throws ArgumentError MTKB.build_function_wrapper(sys,values,args...;
+        chunk_size=200, chunk_eltype=Real, require_chunking=true, output_type=Array)
+    pair=MTKB.build_function_wrapper(sys,values,args...;
+        chunk_size=200, require_chunking=true, output_type=Array)
+    actual=similar(states[3]); expected=similar(states[3])
+    Base.invokelatest(MTKB.eval_or_rgf(pair[2]),actual,states[3],p,0.0)
+    Base.invokelatest(MTKB.eval_or_rgf(baseline[2]),expected,states[3],p,0.0)
+    @test isequal(actual,expected)
+end
+
+@testset "cross-boundary slot types and opaque lifetime" begin
+    statements=Any[:(a=sin(x)),:(b=a+x),:(i=x>0 ? 9007199254740993 : 0),
+        :(flag=x>0),:(c=b*a),:(d=c+b),:(out[1]=flag ? d : a),:(out[2]=i),:out]
+    types=Dict{Symbol,Any}(:a=>Real,:b=>Real,:c=>Real,:d=>Real,:i=>Int,:flag=>Bool)
+    plan=MTKB._shared_chunk_plan(statements,types,2)
+    @test plan.counts[:int] == plan.counts[:bool] == 1
+    @test length(unique(values(plan.slots))) == length(plan.slots)
+    fn=Expr(:function,Expr(:tuple,:out,:x),Expr(:block,statements...))
+    f=MTKB.eval_or_rgf(MTKB._shared_chunk_expr(fn,types,2,Float64))
+    out=zeros(Int,2)
+    Base.invokelatest(f,out,0.0)
+    @test out[2] == 0
+    # Integer values above 2^53 never pass through floating-point slots.
+    integer_out=Vector{Any}(undef,2)
+    Base.invokelatest(f,integer_out,1.0)
+    @test integer_out[2] === 9007199254740993
+    hidden=Any[:(a=begin hidden=sin(x); hidden+x end),:(b=a*x),:(out[1]=hidden+b),:out]
+    @test first(MTKB._shared_chunk_plan(hidden,Dict(:a=>Real,:b=>Real),1).ranges) == 1:3
+end
+
+@testset "mixed scalar/dual slots, n-ary arithmetic and bounded default AD" begin
+    # Parameter-only intermediates remain Float64 when the state is Dual.
+    fn = :(function (out,x,p)
+        a = sin(p)
+        b = cos(p)
+        c = sin(x)
+        d = cos(x)
+        e = (a+b+c+d+a+b+c+d) + a
+        f = sin(e)
+        h = a*b*c*d*a*b*c*d
+        g = f+a+b+c+d+a+b+c+d+h
+        out[1] = g
+        out
+    end)
+    types=Dict{Symbol,Any}(s=>Real for s in (:a,:b,:c,:d,:e,:f,:g,:h))
+    chunked=MTKB._shared_chunk_expr(fn,types,2,Float64)
+    reference=MTKB.eval_or_rgf(fn)
+    f=MTKB.eval_or_rgf(chunked)
+    for x in (0.3,ForwardDiff.Dual(0.3,ntuple(i->Float64(i),12)))
+        out,expected=similar([x]),similar([x])
+        Base.invokelatest(reference,expected,x,0.7)
+        Base.invokelatest(f,out,x,0.7)
+        @test isequal(out,expected)
+        @test Base.invokelatest(warmed_allocations,f,out,x,0.7) == 0
+    end
+    conditional=:(function (out,x)
+        a = x > 0 ? x : 1.0
+        b = sin(a)
+        c = b+a
+        out[1] = c
+        out
+    end)
+    f=MTKB.eval_or_rgf(MTKB._shared_chunk_expr(conditional,Dict(:a=>Real,:b=>Real,:c=>Real),1,Float64))
+    reference=MTKB.eval_or_rgf(conditional)
+    for value in (-0.3,0.3,-0.3)
+        x=ForwardDiff.Dual(value,(1.0,2.0))
+        out,expected=similar([x]),similar([x])
+        Base.invokelatest(reference,expected,x)
+        Base.invokelatest(f,out,x)
+        @test isequal(out,expected)
+        @test Base.invokelatest(warmed_allocations,f,out,x) == 0
+    end
+end
+
+@testset "n-ary array fallback and argument effect order" begin
+    arrays=:(function (out,x)
+        a = [x]
+        b = [x]
+        c = [x]
+        d = a+b+c
+        out[1] = d[1]
+        e = sin(x)
+        out[2] = e
+        out
+    end)
+    candidate=MTKB.eval_or_rgf(MTKB._shared_chunk_expr(arrays,Dict(:e=>Real),2,Float64))
+    reference=MTKB.eval_or_rgf(arrays)
+    x=ForwardDiff.Dual(0.3,(1.0,2.0))
+    out,expected=similar([x,x]),similar([x,x])
+    Base.invokelatest(candidate,out,x)
+    Base.invokelatest(reference,expected,x)
+    @test isequal(out,expected)
+    calls=Int[]
+    sandbox=Module(gensym(:ArgumentOrder))
+    Core.eval(sandbox,:(const calls=$calls))
+    fn=:(function (out,x,p)
+        a=sin(x)
+        b=+(begin push!(calls,1); a end, begin push!(calls,2); p end,
+            begin push!(calls,3); a end, begin push!(calls,4); p end)
+        c=b+a
+        out[1]=c
+        out
+    end)
+    candidate=Core.eval(sandbox,MTKB._shared_chunk_expr(fn,Dict(:a=>Real,:b=>Real,:c=>Real),1,Float64))
+    reference=Core.eval(sandbox,fn)
+    Base.invokelatest(reference,expected,x,0.7)
+    @test calls == [1,2,3,4]
+    empty!(calls)
+    Base.invokelatest(candidate,out,x,0.7)
+    @test calls == [1,2,3,4]
+    @test isequal(out[1],expected[1])
+end
+
+@testset "scope exits and quoted code stay unsplit" begin
+    returning=:(function (out,x)
+        a=sin(x)
+        x>0 && return out
+        b=cos(a)
+        out[1]=b
+        out
+    end)
+    @test MTKB._shared_chunk_expr(returning,Dict(:a=>Real,:b=>Real),1,Float64) == returning
+    quoted=:(function (out,x)
+        a=sin(x)
+        b=quote a+x end
+        out[1]=a
+        out
+    end)
+    @test MTKB._shared_chunk_expr(quoted,Dict(:a=>Real),1,Float64) == quoted
+end
+
+function warmed_array_allocations(f::F,out,args...) where {F}
+    f(out,args...)
+    @allocated f(out,args...)
+end
+@testset "dense array references cross chunks without scratch allocation" begin
+    fn=:(function (out,x,v)
+        a=identity(v)
+        b=sin(x)
+        c=a[1]+b
+        d=c+x
+        out[1]=d+a[end]
+        out
+    end)
+    types=Dict{Symbol,Any}(:a=>Vector{Real},:b=>Real,:c=>Real,:d=>Real)
+    ex=MTKB._shared_chunk_expr(fn,types,2,Float64,false,true)
+    @test MTKB._is_shared_chunk_expr(ex)
+    reference=MTKB.eval_or_rgf(fn)
+    candidate=MTKB.eval_or_rgf(ex)
+    @test length(candidate.scratch.arrays)==1
+    for x in (0.3,ForwardDiff.Dual(0.3,(1.0,-0.5)))
+        for v in ([0.2,0.7], [ForwardDiff.Dual(z,(0.5,1.0)) for z in (0.2,0.7)])
+            # A plain state with dual-valued array parameters is supported too.
+            T=promote_type(typeof(x),eltype(v))
+            out,expected=zeros(T,1),zeros(T,1)
+            fill!(candidate.scratch.arrays,nothing)
+            Base.invokelatest(reference,expected,x,v)
+            Base.invokelatest(candidate,out,x,v)
+            @test isequal(out,expected)
+            @test candidate.scratch.arrays[1] === v
+            @test Base.invokelatest(warmed_array_allocations,candidate,out,x,v)==0
+        end
+    end
+    copy=deepcopy(candidate)
+    @test copy.scratch.arrays !== candidate.scratch.arrays
+    io=IOBuffer();serialize(io,candidate);seekstart(io);restored=deserialize(io)
+    @test restored.scratch.arrays !== candidate.scratch.arrays
+    out,expected=zeros(1),zeros(1)
+    Base.invokelatest(restored,out,0.3,[0.2,0.7])
+    Base.invokelatest(reference,expected,0.3,[0.2,0.7])
+    @test isequal(out,expected)
+    @test_throws ArgumentError Base.invokelatest(candidate,out,0.3,view([0.2,0.7],:))
+    @test_throws ArgumentError Base.invokelatest(candidate,out,0.3,Float32[0.2,0.7])
+    allocating_fn=:(function (out,x,v)
+        a=Base.broadcast(+,v,x)
+        b=sin(x)
+        c=a[1]+b
+        d=c+x
+        out[1]=d+a[end]
+        out
+    end)
+    allocating_reference=MTKB.eval_or_rgf(allocating_fn)
+    allocating_candidate=MTKB.eval_or_rgf(MTKB._shared_chunk_expr(allocating_fn,types,2,Float64,false,true))
+    for x in (0.3,ForwardDiff.Dual(0.3,(1.0,-0.5)))
+        out,expected=similar([x]),similar([x]); v=[0.2,0.7]
+        Base.invokelatest(allocating_reference,expected,x,v)
+        Base.invokelatest(allocating_candidate,out,x,v)
+        @test isequal(out,expected)
+        @test Base.invokelatest(warmed_array_allocations,allocating_candidate,out,x,v)==
+            Base.invokelatest(warmed_array_allocations,allocating_reference,expected,x,v)
+    end
+    # Stores retain the original object's identity, including aliases and writes.
+    alias_fn=:(function (out,v)
+        a=identity(v)
+        n=length(a)
+        a[1]=a[1]+1
+        out[1]=a[end]+n
+        out
+    end)
+    alias_ex=MTKB._shared_chunk_expr(alias_fn,Dict{Symbol,Any}(:a=>Vector{Int},:n=>Int),1,Float64,false,true)
+    alias_eval=MTKB.eval_or_rgf(alias_ex)
+    v=[9007199254740993,9007199254740995];out_int=zeros(Int,1)
+    Base.invokelatest(alias_eval,out_int,v)
+    @test v[1]==9007199254740994
+    @test out_int[1]==9007199254740997
+    @test Base.invokelatest(warmed_array_allocations,alias_eval,out_int,v)==0
+    # Unknown live containers cannot silently create a nearly-whole helper.
+    @test_throws ArgumentError MTKB._shared_chunk_expr(fn,
+        Dict{Symbol,Any}(:a=>Any,:b=>Real,:c=>Real,:d=>Real),2,Float64,false,true)
+end
+
+@testset "typed isbits references, bounded opaque intervals and aliases" begin
+    fn=:(function (out,x,p)
+        config=identity(p)
+        dims=(length(out),)
+        offset=(config.scale,2)
+        a=sin(x)
+        b=a+x
+        c=b-offset[1]*offset[2]
+        out[dims[1]]=c+config.scale
+        out
+    end)
+    T=NamedTuple{(:scale,),Tuple{Float64}}
+    types=Dict{Symbol,Any}(:config=>T,:dims=>Tuple{Int},:offset=>Tuple{Float64,Int},:a=>Real,:b=>Real,:c=>Real)
+    ex=MTKB._shared_chunk_expr(fn,types,2,Float64,false,true)
+    candidate=MTKB.eval_or_rgf(ex)
+    # Use ordinary Julia for the reference, avoiding RGF interning of mutable literals.
+    reference=Core.eval(@__MODULE__,fn)
+    @test length(candidate.scratch.objects)==3
+    @test all(r->r[]===nothing,candidate.scratch.objects)
+    for x in (0.3,ForwardDiff.Dual(0.3,(1.0,-0.5)))
+        p=(;scale=0.7);out,expected=similar([x]),similar([x])
+        Base.invokelatest(reference,expected,x,p)
+        Base.invokelatest(candidate,out,x,p)
+        @test isequal(out,expected)
+        @test Base.invokelatest(warmed_array_allocations,candidate,out,x,p)==0
+    end
+    copy=deepcopy(candidate)
+    @test all(a!==b for (a,b) in zip(copy.scratch.objects,candidate.scratch.objects))
+    io=IOBuffer();serialize(io,candidate);seekstart(io);restored=deserialize(io)
+    @test all(a!==b for (a,b) in zip(restored.scratch.objects,candidate.scratch.objects))
+    @test !MTKB._chunk_isbits_storage_type(Ptr{Nothing})
+    @test !MTKB._chunk_isbits_storage_type(Tuple{Ptr{Nothing}})
+    @test MTKB._chunk_isbits_storage_type(T)
+    dual_scale=(;scale=ForwardDiff.Dual(0.7,(1.0,-0.5)))
+    @test_throws TypeError Base.invokelatest(candidate,[ForwardDiff.Dual(0.0,(0.0,0.0))],0.3,dual_scale)
+
+    # A short opaque interval straddling the target can be preceded by a cut.
+    short_opaque=:(function (out,x)
+        b=sin(x)
+        c=cos(x)
+        a=[x]
+        d=c+b
+        e=a[1]+d
+        f=e+b
+        out[1]=f
+        out
+    end)
+    opaque_types=Dict{Symbol,Any}(s=>Real for s in (:b,:c,:d,:e,:f))
+    bounded=MTKB._shared_chunk_expr(short_opaque,opaque_types,4,Float64,false,true)
+    @test MTKB._is_shared_chunk_expr(bounded)
+    a,b=zeros(1),zeros(1)
+    Base.invokelatest(MTKB.eval_or_rgf(bounded),a,0.3)
+    Base.invokelatest(MTKB.eval_or_rgf(short_opaque),b,0.3)
+    @test isequal(a,b)
+    # An input binding assigned once later is still mutable at the alias point.
+    alias=:(function (out,x)
+        a=x
+        x=x+1
+        b=sin(a)
+        c=b+x
+        out[1]=c
+        out
+    end)
+    alias_types=Dict{Symbol,Any}(s=>Real for s in (:a,:x,:b,:c))
+    alias_candidate=MTKB.eval_or_rgf(MTKB._shared_chunk_expr(alias,alias_types,1,Float64,false,true))
+    alias_reference=MTKB.eval_or_rgf(alias)
+    for x in (0.3,ForwardDiff.Dual(0.3,(1.0,-0.5)))
+        a,b=similar([x]),similar([x])
+        Base.invokelatest(alias_candidate,a,x)
+        Base.invokelatest(alias_reference,b,x)
+        @test isequal(a,b)
+        @test Base.invokelatest(warmed_array_allocations,alias_candidate,a,x)==0
+    end
+end
+
+# A runtime callable whose symbolic declaration is a function type, like a cache
+# allocator parameter: the declared `FnType` is an empty marker struct.
+struct ChunkTestAllocator
+    scale::Float64
+end
+(a::ChunkTestAllocator)(x) = a.scale * x
+
+@testset "callable bindings are opaque across chunk cuts" begin
+    FT = MTKB.SU.FnType{Tuple, Any, Any}
+    @test !MTKB._chunk_isbits_storage_type(FT)
+    @test !MTKB._chunk_isbits_storage_type(typeof(-))
+    @test !MTKB._chunk_isbits_storage_type(Tuple{typeof(sin), Float64})
+    @test !MTKB._chunk_isbits_storage_type(Type{Float64})
+    @test MTKB._chunk_isbits_storage_type(Tuple{Int, Float64})
+    n = 60
+    syms = [Symbol("##cse#", i) for i in 1:n]
+    alloc = Symbol("##cse#alloc")
+    body = Any[:(local $(syms[1]) = x + 1), Expr(:local, Expr(:(=), alloc, :(p.alloc)))]
+    append!(body, [:(local $(syms[i]) = sin($(syms[i - 1]))) for i in 2:20])
+    # The allocator is live across statements where the planner would cut.
+    push!(body, :(local $(syms[21]) = $alloc($(syms[20]))))
+    append!(body, [:(local $(syms[i]) = sin($(syms[i - 1])) + x) for i in 22:40])
+    push!(body, :(local $(syms[41]) = $alloc($(syms[40]))))
+    append!(body, [:(local $(syms[i]) = cos($(syms[i - 1])) + x) for i in 42:n])
+    push!(body, :(out[1] = $(syms[n])), :out)
+    fn = Expr(:function, Expr(:tuple, :out, :x, :p), Expr(:block, body...))
+    types = Dict{Symbol, Any}(s => Real for s in syms)
+    types[alloc] = FT
+    ex = MTKB._shared_chunk_expr(fn, types, 5, Float64, false, false)
+    @test MTKB._is_shared_chunk_expr(ex)
+    candidate = MTKB.eval_or_rgf(ex)
+    reference = MTKB.eval_or_rgf(fn)
+    # No typed slot carries the callable between helpers.
+    @test isempty(candidate.scratch.objects)
+    p = (; alloc = ChunkTestAllocator(0.5))
+    for x in (0.3, ForwardDiff.Dual(0.3, (1.0, -0.5)))
+        actual, expected = similar([x]), similar([x])
+        Base.invokelatest(candidate, actual, x, p)
+        Base.invokelatest(reference, expected, x, p)
+        @test isequal(actual, expected)
+    end
+    # Required bounded helpers cannot silently split the allocator's lifetime.
+    @test_throws ArgumentError MTKB._shared_chunk_expr(fn, types, 5, Float64, false, true)
+end
+
+# SymbolicUtils' allocator protocol, `allocator(reference)(size)`, like a cache
+# parameter's `DiffCacheAllocatorAPIWrapper`: the buffer takes the reference's type.
+struct ChunkTestBufferAllocator end
+(a::ChunkTestBufferAllocator)(reference) = Base.Fix1(a, reference)
+(a::ChunkTestBufferAllocator)(reference, sz::NTuple{N, Int}) where {N} = zeros(typeof(reference), sz)
+
+@testset "allocated buffers keep the allocator's element type across chunk cuts" begin
+    n = 60
+    syms = [Symbol("##cse#", i) for i in 1:n]
+    alloc, fixed, buffer = Symbol("##cse#alloc"), Symbol("##cse#fixed"), Symbol("##cse#buffer")
+    fillfn = MTKB.SU.Code.fill_arr!
+    body = Any[Expr(:local, Expr(:(=), alloc, :(p.alloc))),
+        :(local $fixed = $alloc(u[1])), :(local $buffer = $fixed((3,))),
+        # Integer literal contents give the buffer an integer symbolic type.
+        :(filled = $fillfn($buffer, Val((3,)), 0, 1, 0)),
+        :(local $(syms[1]) = sin(u[1]))]
+    append!(body, [:(local $(syms[i]) = sin($(syms[i - 1])) + u[2]) for i in 2:n])
+    append!(body, [:(out[1] = filled[2] + $(syms[end])), :(out[2] = $buffer[1] * u[2]), :out])
+    fn = Expr(:function, Expr(:tuple, :out, :u, :p), Expr(:block, body...))
+    types = Dict{Symbol, Any}(s => Real for s in syms)
+    types[alloc] = MTKB.SU.FnType{Tuple, Any, Any}
+    types[buffer] = types[:filled] = Vector{Int64}
+    ex = MTKB._shared_chunk_expr(fn, types, 10, Float64, false, true)
+    @test MTKB._is_shared_chunk_expr(ex)
+    candidate, reference = MTKB.eval_or_rgf(ex), MTKB.eval_or_rgf(fn)
+    p = (; alloc = ChunkTestBufferAllocator())
+    for u in ([0.2, 0.3], ForwardDiff.Dual.([0.2, 0.3], 1.0))
+        actual, expected = similar(u), similar(u)
+        Base.invokelatest(candidate, actual, u, p)
+        Base.invokelatest(reference, expected, u, p)
+        @test isequal(actual, expected)
+    end
+    # Only the buffer and its fill qualify: other integer arrays keep their exact
+    # contract, and a one-argument call of an ordinary callable is not a buffer.
+    statements = MTKB._chunk_flatten!(Any[], fn.args[2])
+    push!(statements, :(local idx = copy(ix)), :(local val = $fixed(u)))
+    @test MTKB._chunk_allocated_buffers(statements) == Set([buffer, :filled])
+end
+
+@testset "scratch accessors never constant-propagate their slot" begin
+    # A const-prop result per literal slot makes inference of large chunked
+    # functions quadratic; the result type never depends on the slot.
+    for f in (MTKB._read_chunk, MTKB._write_chunk!, MTKB._read_chunk_array,
+            MTKB._write_chunk_array!)
+        @test all(m -> m.constprop == 0x02, methods(f))
+    end
+end
+
+@testset "singleton function bindings are substituted across chunk cuts" begin
+    # CSE can bind a plain function object (e.g. `-` for a higher-order call).
+    # It is stateless, so its uses take the literal and no live interval remains.
+    n = 60
+    syms = [Symbol("##cse#", i) for i in 1:n]
+    minus = Symbol("##cse#minus")
+    body = Any[:(local $(syms[1]) = x + 1), Expr(:local, Expr(:(=), minus, -))]
+    append!(body, [:(local $(syms[i]) = sin($(syms[i - 1]))) for i in 2:20])
+    push!(body, :(local $(syms[21]) = $minus($(syms[20]), x)))
+    append!(body, [:(local $(syms[i]) = sin($(syms[i - 1])) + x) for i in 22:58])
+    push!(body, :(local $(syms[59]) = map($minus, ($(syms[58]),))[1]))
+    push!(body, :(local $(syms[60]) = cos($(syms[59]))))
+    push!(body, :(out[1] = $(syms[n])), :out)
+    fn = Expr(:function, Expr(:tuple, :out, :x), Expr(:block, body...))
+    types = Dict{Symbol, Any}(s => Real for s in syms)
+    types[minus] = typeof(-)
+    # Strict bounded chunking succeeds: the binding imposes no opaque interval.
+    ex = MTKB._shared_chunk_expr(fn, types, 5, Float64, false, true)
+    @test MTKB._is_shared_chunk_expr(ex)
+    mentions(x) = x === minus || x isa Expr && any(mentions, x.args)
+    @test !mentions(ex)
+    candidate = MTKB.eval_or_rgf(ex)
+    reference = MTKB.eval_or_rgf(fn)
+    @test isempty(candidate.scratch.objects)
+    for x in (0.3, ForwardDiff.Dual(0.3, (1.0, -0.5)))
+        actual, expected = similar([x]), similar([x])
+        Base.invokelatest(candidate, actual, x)
+        Base.invokelatest(reference, expected, x)
+        @test isequal(actual, expected)
+    end
+    # A function binding whose value is not a singleton literal stays opaque.
+    closure = Symbol("##cse#closure")
+    body2 = copy(body)
+    body2[2] = Expr(:local, Expr(:(=), closure, :(y -> y - x)))
+    body2 = [MTKB._chunk_replace(s, Dict(minus => closure)) for s in body2]
+    fn2 = Expr(:function, fn.args[1], Expr(:block, body2...))
+    types2 = delete!(copy(types), minus)
+    types2[closure] = Function
+    @test_throws ArgumentError MTKB._shared_chunk_expr(fn2, types2, 5, Float64, false, true)
+end
+
+@testset "global aliases keep their value across effects" begin
+    scope=Module(gensym(:GlobalAliasScope))
+    Core.eval(scope,:(binding=0.3))
+    Core.eval(scope,:(calls=0))
+    Core.eval(scope,:(function mutate!(); global binding=1.3; global calls+=1; nothing; end))
+    fn=:(function (out,x)
+        a=binding
+        mutate!()
+        b=sin(a)+x
+        c=b+x
+        out[1]=c
+        out
+    end)
+    types=Dict{Symbol,Any}(:a=>Real,:b=>Real,:c=>Real)
+    candidate=Core.eval(scope,MTKB._shared_chunk_expr(fn,types,1,Float64,false,true))
+    reference=Core.eval(scope,fn)
+    actual,expected=zeros(1),zeros(1)
+    Base.invokelatest(reference,expected,0.2)
+    Core.eval(scope,:(binding=0.3));Core.eval(scope,:(calls=0))
+    Base.invokelatest(candidate,actual,0.2)
+    @test isequal(actual,expected)
+    @test getfield(scope,:calls)==1
+end
+# Count each lowered method independently, including nested anonymous helpers.
+function chunk_method_sizes(x, sizes=Int[])
+    if x isa Core.CodeInfo
+        push!(sizes, length(x.code))
+        foreach(a -> chunk_method_sizes(a, sizes), x.code)
+    elseif x isa Expr
+        foreach(a -> chunk_method_sizes(a, sizes), x.args)
+    elseif x isa QuoteNode
+        chunk_method_sizes(x.value, sizes)
+    end
+    return sizes
+end
+
+@testset "private array element type is rematerialized across fill chunks" begin
+    n = 1000
+    a = Symbol("##cse#1")
+    fn = Expr(:function, Expr(:tuple, :out, :u), Expr(:block,
+        :(local $a = u[1] + 1), :(buffer = zeros(eltype(u), $n)), :(T = $(eltype)(buffer)),
+        [:(buffer[$i] = convert(T, $a + $i)) for i in 1:n]...,
+        :(local result = buffer), :(copyto!(out, result))))
+    types = Dict{Symbol, Any}(a => Real, :result => Vector{Real})
+    ex = MTKB._shared_chunk_expr(fn, types, 50, Float64, false, true)
+    @test MTKB._is_shared_chunk_expr(ex)
+    @test maximum(chunk_method_sizes(Meta.lower(Main, ex.args[2]))) < 20000
+    f, ref = MTKB.eval_or_rgf(ex), MTKB.eval_or_rgf(fn)
+    for u in ([0.2], ForwardDiff.Dual.([0.2], 1.0))
+        out, original = similar(u, n), similar(u, n)
+        @test isequal(f(out, u), ref(original, u))
+    end
+    # Reassignment of the array binding must keep the original snapshot of T.
+    repeated = deepcopy(fn)
+    insert!(repeated.args[2].args, 4, :(buffer = zeros(eltype(u), $n)))
+    @test_throws ArgumentError MTKB._shared_chunk_expr(repeated, types, 50, Float64, false, true)
+end
+
+@testset "parent passes grouped wrapper bindings" begin
+    n, width = 2000, 64
+    syms = [Symbol("##cse#", i) for i in 1:n]
+    bindings = [Symbol(:binding_, i) for i in 1:width]
+    body = Any[:($(bindings[i]) = u[$i]) for i in 1:width]
+    push!(body, :(local $(syms[1]) = u[1]))
+    append!(body, [:(local $(syms[i]) = $(syms[i-1]) + $(bindings[mod1(i,width)])) for i in 2:n])
+    push!(body, :(out[1] = $(syms[end])))
+    fn = Expr(:function, Expr(:tuple, :out, :u), Expr(:block, body...))
+    types = Dict(s => Real for s in syms)
+    for target in (50, 100, 250)
+        ex = MTKB._shared_chunk_expr(fn, types, target, Float64, false, true)
+        @test MTKB._is_shared_chunk_expr(ex)
+        @test maximum(chunk_method_sizes(Meta.lower(Main, ex.args[2]))) < 20000
+        calls = filter(x -> Meta.isexpr(x, :call) && Meta.isexpr(x.args[1], :function), ex.args[2].args[2].args)
+        @test all(x -> length(x.args) == 5, calls) # helper, scratch, out, u, bindings
+        candidate, reference = MTKB.eval_or_rgf(ex), MTKB.eval_or_rgf(fn)
+        actual, expected = zeros(1), zeros(1)
+        u = collect(1.0:width)
+        @test isequal(candidate(actual, u), reference(expected, u))
+    end
+end
+
+@testset "private mutating array return retains destination type" begin
+    n = 200
+    syms = [Symbol("##cse#",i) for i in 1:n]
+    fillfn = MTKB.SU.Code.fill_arr!
+    body = Any[:(local $(syms[1]) = copy(u)),
+        :(filled = $fillfn($(syms[1]), Val((2,)), u[1]+1, u[2]-1)),
+        :(local $(syms[2]) = sin(u[1]))]
+    append!(body, [:(local $(syms[i]) = sin($(syms[i-1])) + u[2]) for i in 3:n])
+    append!(body, [:(out[1] = filled[1] + $(syms[end])),
+        :(out[2] = filled[2] - $(syms[end])), Expr(:tuple,:out,syms[1],:filled)])
+    fn = Expr(:function, Expr(:tuple,:out,:u), Expr(:block,body...))
+    types = Dict{Symbol,Any}(s=>Real for s in syms)
+    types[syms[1]] = Vector{Real}
+    ex = MTKB._shared_chunk_expr(fn,types,20,Float64,false,true)
+    @test MTKB._is_shared_chunk_expr(ex)
+    # The fill is written out as one store per value, without a vararg call.
+    fill_calls(x) = x isa Expr ? Int(x.head===:call && x.args[1]===fillfn) +
+        sum(fill_calls,x.args;init=0) : 0
+    @test fill_calls(fn) == 1 && fill_calls(ex) == 0
+    candidate, reference = MTKB.eval_or_rgf(ex), MTKB.eval_or_rgf(fn)
+    for u in ([0.2,0.3],ForwardDiff.Dual.([0.2,0.3],1.0))
+        actual = candidate(similar(u),u)
+        expected = reference(similar(u),u)
+        @test isequal(actual[1],expected[1])
+        @test actual[2] === actual[3]
+    end
+end
+
+@testset "literal reference bindings preserve identity and mutation order" begin
+    n=200
+    syms=[Symbol("##cse#",i) for i in 1:n]
+    literal=Ref(10.0)
+    model=Symbol("##cse#literal_model")
+    body=Any[:(local $(syms[1]) = begin $literal[] += 1; u[1]; end),
+        Expr(:local,Expr(:(=),model,literal))]
+    append!(body,[:(local $(syms[i]) = sin($(syms[i-1])) + u[2]) for i in 2:n])
+    append!(body,[:(out[1] = $(syms[end]) + $model[]),Expr(:tuple,:out,model)])
+    fn=Expr(:function,Expr(:tuple,:out,:u),Expr(:block,body...))
+    types=Dict{Symbol,Any}(s=>Real for s in syms)
+    types[model]=typeof(literal)
+    ex=MTKB._shared_chunk_expr(fn,types,20,Float64,false,true)
+    @test MTKB._is_shared_chunk_expr(ex)
+    candidate=MTKB.eval_or_rgf(ex)
+    # Use ordinary Julia for the reference, avoiding RGF interning of mutable literals.
+    reference=Core.eval(@__MODULE__,fn)
+    for u in ([0.2,0.3],ForwardDiff.Dual.([0.2,0.3],1.0))
+        literal[]=10.0
+        expected=copy(Base.invokelatest(reference,similar(u,1),u)[1])
+        expected_state=literal[]
+        literal[]=10.0
+        actual=candidate(similar(u,1),u)
+        @test isequal(actual[1],expected)
+        @test actual[2] === literal
+        @test literal[] == expected_state == 11.0
+    end
+    # The implicit return of a literal assignment retains that exact object.
+    returning=Expr(:function,fn.args[1],Expr(:block,body[1:end-1]...,
+        Expr(:(=),Symbol("##cse#returned_literal"),literal)))
+    f=MTKB.eval_or_rgf(MTKB._shared_chunk_expr(returning,types,20,Float64,false,true))
+    @test f(zeros(1),[0.2,0.3]) === literal
+end
+
+# A function of `leading` and `n` values whose body is the chunk emitter's code for
+# `f(leading..., x1, ..., xn)`.
+function chunk_emitted(f, leading, n)
+    xs = [Symbol(:x, i) for i in 1:n]
+    call = Expr(:call, f, leading..., xs...)
+    params = [a for a in leading if a isa Symbol]
+    body = MTKB._chunk_nary_call(call, :s, Dict())
+    return Core.eval(@__MODULE__, Expr(:function, Expr(:tuple, params..., xs...), body))
+end
+
+@testset "chunk array literal preserves array_literal semantics" begin
+    lit = MTKB.SU.array_literal
+    d = ForwardDiff.Dual(0.5, (1.0, 2.0))
+    cases = Any[((3,), (1, 2.0, 3)), ((2, 2), (1.0, d, 3, 4.0)), ((2,), (d, d)),
+        ((1, 3), (1, 2, 3)), ((40,), Tuple(Any[isodd(i) ? i : float(i) for i in 1:40])),
+        ((5, 8), Tuple(Any[i == 17 ? d : float(i) for i in 1:40])), ((0,), ())]
+    for (sz, args) in cases
+        expected = lit(sz, args...)
+        actual = Base.invokelatest(chunk_emitted(lit, [:sz], length(args)), sz, args...)
+        @test typeof(actual) === typeof(expected)
+        @test isequal(actual, expected)
+    end
+    @test_throws DimensionMismatch Base.invokelatest(chunk_emitted(lit, [:sz], 3), (2, 2), 1.0, 2.0, 3.0)
+    # The emitter writes array literals out, binding the size and values in order.
+    ex = MTKB._chunk_nary_call(:($lit((2,), f(x), g(x))), :s, Dict())
+    @test Meta.isexpr(ex, :let)
+    @test [b.args[2] for b in ex.args[1].args] == [:((2,)), :(f(x)), :(g(x))]
+end
+
+@testset "ordinary fill preserves primitive semantics" begin
+    fillfn=MTKB.SU.Code.fill_arr!
+    for shape in ((3,),(2,2),(0,))
+        n=prod(shape)
+        a=zeros(shape); b=copy(a)
+        values=ntuple(i->i,n)
+        f=chunk_emitted(fillfn,[:a,:(Val($shape))],n)
+        @test Base.invokelatest(f,a,values...) === a
+        @test fillfn(b,Val(shape),values...) === b
+        @test a == b
+    end
+    # Every value is evaluated, in order, before the first store.
+    effects=Int[]
+    value(i)=(push!(effects,i);Float64(i))
+    call=:($fillfn(a,Val((3,)),value(1),value(2),value(3)))
+    g=Core.eval(@__MODULE__,:((a,value)->$(MTKB._chunk_nary_call(call,:s,Dict()))))
+    a=zeros(3)
+    @test Base.invokelatest(g,a,value) === a
+    @test effects == [1,2,3]
+    @test a == [1,2,3]
+    @test_throws ArgumentError MTKB._chunk_nary_call(:($fillfn(a,Val((3,)),1,2,3,4)),:s,Dict())
+    short=zeros(2)
+    @test_throws BoundsError Base.invokelatest(chunk_emitted(fillfn,[:a,:(Val((3,)))],3),short,1,2,3)
+    @test short == [1,2]
+    # Values of a small union type are stored without boxing.
+    call=:($fillfn(a,Val((2,2)),v[1],v[2],v[3],v[4]))
+    h=Core.eval(@__MODULE__,:((a,v)->$(MTKB._chunk_nary_call(call,:s,Dict()))))
+    v=Union{Float64,Int}[1.0,2,3.0,4]
+    a=zeros(2,2)
+    @test Base.invokelatest(warmed_allocations,h,a,v) == 0
+    @test a == [1.0 3.0; 2.0 4.0]
+end

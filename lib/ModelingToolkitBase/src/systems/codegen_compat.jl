@@ -13,7 +13,7 @@ function generate_rhs(
         eval_expression = false, eval_module = @__MODULE__,
         compiler_options::CompilerOptions = CompilerOptions(),
         implicit_dae = false, scalar = false, override_discrete = false,
-        cachesyms = nothing, extra_args::Tuple = (), chunk_size::Integer = -1, require_chunking::Bool = false, kwargs...
+        cachesyms = nothing, extra_args::Tuple = (), chunk_size::Integer = -1, chunk_eltype = Float64, require_chunking::Bool = false, kwargs...
     )
     return generate_rhs(
         sys,
@@ -22,7 +22,7 @@ function generate_rhs(
             compiler_options,
             codegen_function_options = Symbolics.CodegenFunctionOptions(; kwargs...)
         );
-        implicit_dae, scalar, override_discrete, cachesyms, extra_args, chunk_size, require_chunking
+        implicit_dae, scalar, override_discrete, cachesyms, extra_args, chunk_size, chunk_eltype, require_chunking
     )
 end
 
@@ -43,7 +43,7 @@ function generate_jacobian(
         sys::System; expression = Val{true}, wrap_gfw = Val{false},
         eval_expression = false, eval_module = @__MODULE__,
         compiler_options::CompilerOptions = CompilerOptions(),
-        simplify = false, sparse = false, chunk_size::Integer = 0, require_chunking::Bool = false, kwargs...
+        simplify = false, sparse = false, chunk_size::Integer = 0, chunk_eltype = Float64, require_chunking::Bool = false, kwargs...
     )
     return generate_jacobian(
         sys,
@@ -52,7 +52,7 @@ function generate_jacobian(
             compiler_options,
             codegen_function_options = Symbolics.CodegenFunctionOptions(; kwargs...)
         );
-        simplify, sparse, chunk_size, require_chunking
+        simplify, sparse, chunk_size, chunk_eltype, require_chunking
     )
 end
 
@@ -60,7 +60,7 @@ function generate_tgrad(
         sys::System; expression = Val{true}, wrap_gfw = Val{false},
         eval_expression = false, eval_module = @__MODULE__,
         compiler_options::CompilerOptions = CompilerOptions(),
-        simplify = false, chunk_size::Integer = 0, require_chunking::Bool = false, kwargs...
+        simplify = false, chunk_size::Integer = 0, chunk_eltype = Float64, require_chunking::Bool = false, kwargs...
     )
     return generate_tgrad(
         sys,
@@ -69,7 +69,7 @@ function generate_tgrad(
             compiler_options,
             codegen_function_options = Symbolics.CodegenFunctionOptions(; kwargs...)
         );
-        simplify, chunk_size, require_chunking
+        simplify, chunk_size, chunk_eltype, require_chunking
     )
 end
 
@@ -322,7 +322,7 @@ Base.@nospecializeinfer function build_explicit_observed_function(
         ps = parameters(sys; initial_parameters = true), return_inplace = Val(false),
         param_only = false, throw = true, wrap_delays = is_dde(sys) && !param_only,
         force_time_independent = false, compiler_options::CompilerOptions = CompilerOptions(),
-        chunk_size::Integer = 0, require_chunking::Bool = false, kwargs...
+        chunk_size::Integer = 0, chunk_eltype = Float64, require_chunking::Bool = false, kwargs...
     )
     return build_explicit_observed_function(
         sys, ts,
@@ -331,7 +331,7 @@ Base.@nospecializeinfer function build_explicit_observed_function(
             codegen_function_options = Symbolics.CodegenFunctionOptions(; checkbounds, kwargs...)
         );
         inputs, disturbance_inputs, known_disturbance_inputs, disturbance_argument,
-        output_type, ps, return_inplace, param_only, throw, wrap_delays, force_time_independent, chunk_size, require_chunking
+        output_type, ps, return_inplace, param_only, throw, wrap_delays, force_time_independent, chunk_size, chunk_eltype, require_chunking
     )
 end
 

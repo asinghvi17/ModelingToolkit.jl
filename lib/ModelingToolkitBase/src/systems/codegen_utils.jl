@@ -366,6 +366,11 @@ function eval_or_rgf(
         expr::Expr; eval_expression = false, eval_module = @__MODULE__,
         compiler_options::CompilerOptions = CompilerOptions()
     )
+    if _is_shared_chunk_expr(expr)
+        return SharedChunkFunction(
+            eval_or_rgf(expr.args[2]; eval_expression, eval_module, compiler_options),
+            Core.eval(@__MODULE__, expr.args[3]))
+    end
     if _has_options(compiler_options)
         if _COMPILER_OPTIONS_SUPPORTED
             expr = _inject_compiler_options_meta(expr, compiler_options)
@@ -779,23 +784,31 @@ composed `wrap_code`, the resolved `optimize`, and the `output_type`-derived
   argument.
 - `extra_assignments`: Extra `Assignment` statements to prefix to `expr`, after all other
   assignments.
-- `chunk_size`: Off (`0`) by default. Very large generated functions take superlinear time to
-  compile, so when the right-hand side is a vector whose reachable `IRStructure` statements
-  number more than $DEFAULT_CHUNK_THRESHOLD, it is split into helper functions that each build a slice
-  of the output, and the generated in-place function calls them in turn while the out-of-place
-  function `vcat`s their results. `-1` does this automatically, into helpers reaching about
-  $DEFAULT_CHUNK_SIZE statements each, unless the helpers would recompute too many shared
-  subexpressions; `0` (the default) never splits; a positive value splits any function with more
-  reachable statements than `chunk_size` into helpers of about `chunk_size` statements. The
-  statements of each slice are counted by a traversal of the IR from its elements.
-  A chunked in-place function writes each helper's slice directly into `out`, so enabling this
-  requires that `out` does not alias any input (an unchunked function happens to tolerate this
-  only incidentally).
-- `require_chunking`: Fail with `ArgumentError` if the requested chunking is unsupported,
-  or a function above the threshold cannot be split. Small supported functions need no
-  helpers. This does not impose a strict maximum helper size: an individual output may
-  exceed the target. To require both variants to be chunked, specify a plain `Array`
-  container via `output_type` or `similarto`. Defaults to `false`.
+- `chunk_size`: `0` disables chunking. A positive value partitions a scalar-vector
+  CPU function above that reachable-IR threshold, targeting that many emitted
+  statements per helper. A negative value uses `$DEFAULT_CHUNK_THRESHOLD` and
+  `$DEFAULT_CHUNK_SIZE`. Computations retain their original order and are emitted
+  once; typed scalar temporaries needed by later helpers use preallocated scratch.
+  A live non-scalar, nested control flow or array kernel can exceed the target.
+  Plain `Array` output containers support both variants; when the container is
+  inferred, only the in-place variant is split. Out-of-place evaluation allocates
+  its result as usual. Each callable owns mutable scratch and is neither reentrant
+  nor safe for concurrent calls; use `deepcopy` for independent owners.
+- `chunk_eltype`: Base floating-point type (`Float16`, `Float32` or `Float64`,
+  default `Float64`) of real scratch. Each slot preallocates a value and 15
+  ForwardDiff partials, with a scalar/dual tag to retain the original type of
+  parameter-only intermediates. A concrete non-nested dual type reserves its own
+  width and base type instead. One concrete dual type per invocation is detected
+  from the arguments and numeric parameter buffers. Nested/mixed dual types,
+  excess width, incompatible stored scalars and ReverseDiff tracked values fail
+  explicitly, without conversion or per-call scratch allocation. Integer and
+  boolean temporaries use separate typed slots. Built-in scalar n-ary `+`/`*`
+  retain Base's exact left-fold order during AD without its boxed vararg fallback;
+  non-scalar calls retain ordinary dispatch.
+- `require_chunking`: Fail with `ArgumentError` for unsupported configurations or
+  when a function above the threshold has no legal cut. Small supported functions
+  stay whole. This is not a hard size cap. Specify a plain `Array` container via
+  `output_type` or `similarto` to require chunking of both function variants.
 - `codegen_function_options`: A [`Symbolics.CodegenFunctionOptions`](@ref) holding the
   code-generation options forwarded to `codegen_function`. `build_function_wrapper` reads
   `wrap_code` and `optimize` from it and writes the transformed values back (the composed
@@ -822,6 +835,7 @@ struct BuildFunctionWrapperOptions
     extra_assignments::Vector{Assignment}
     n_param_buffers::Union{Nothing, Int}
     chunk_size::Int
+    chunk_eltype::Any
     require_chunking::Bool
     codegen::Symbolics.CodegenFunctionOptions
 end
@@ -832,7 +846,7 @@ function BuildFunctionWrapperOptions(;
         histfn = DDE_HISTORY_FUN, histfn_symbolic = histfn,
         create_bindings = false, output_type = nothing, mkarray = nothing,
         wrap_mtkparameters = true, extra_assignments = Assignment[],
-        n_param_buffers = nothing, chunk_size::Integer = 0, require_chunking::Bool = false,
+        n_param_buffers = nothing, chunk_size::Integer = 0, chunk_eltype = Float64, require_chunking::Bool = false,
         codegen_function_options::Symbolics.CodegenFunctionOptions = Symbolics.CodegenFunctionOptions()
     )
     # The constructor only accepts valid `build_function_wrapper` options; there is no
@@ -845,7 +859,7 @@ function BuildFunctionWrapperOptions(;
     return BuildFunctionWrapperOptions(
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
-        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size, require_chunking,
+        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size, chunk_eltype, require_chunking,
         codegen_function_options
     )
 end
@@ -868,7 +882,7 @@ Base.@nospecializeinfer function build_function_wrapper(
         wrap_code = (identity, identity),
         create_bindings = false, @nospecialize(output_type::Union{Nothing, Type} = nothing), mkarray = nothing,
         wrap_mtkparameters = true, extra_assignments = Assignment[],
-        n_param_buffers::Int = -1, chunk_size::Integer = 0, require_chunking::Bool = false,
+        n_param_buffers::Int = -1, chunk_size::Integer = 0, chunk_eltype = Float64, require_chunking::Bool = false,
         optimize = nothing, @nospecialize(kwargs...)
     )
     # Thin, backwards-compatible keyword entry point: bundle the options into a single
@@ -882,124 +896,18 @@ Base.@nospecializeinfer function build_function_wrapper(
     opts = BuildFunctionWrapperOptions(;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn, histfn_symbolic, create_bindings, output_type, mkarray,
-        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size, require_chunking,
+        wrap_mtkparameters, extra_assignments, n_param_buffers, chunk_size, chunk_eltype, require_chunking,
         codegen_function_options = Symbolics.CodegenFunctionOptions(; wrap_code, optimize, kwargs...)
     )
     return build_function_wrapper(sys, expr, collect(Any, args), opts)
 end
 
-# An explicitly requested container is chunked only if it is a plain `Array` (`nothing`, the
-# container of the runtime arguments, is handled in `_build_chunked`): the `vcat` of the slices
-# would lose or duplicate the metadata of labelled and static containers.
+# Keep the existing plain-Array eligibility contract. An inferred out-of-place
+# container stays whole; labelled/static/custom containers are not newly enabled.
 _is_plain_array_type(::Nothing) = true
 _is_plain_array_type(T) = T isa Type && T <: Array
 
-# Contiguous slices of the output vector `expr`, each reaching about `target` statements of
-# `ir`, or `nothing` if the function should not be chunked. Only the statements reachable from
-# the elements of `expr` are counted (a graph traversal, `ir` is typically shared with much
-# unrelated work), and each slice is grown element by element until its own reachable
-# statements, which are exactly what its helper has to compile, reach `target`.
-function _chunk_ranges(ir::IRStructure{VartypeT}, expr, chunk_size::Int)
-    chunk_size == 0 && return nothing
-    expr isa AbstractVector{SymbolicT} || return nothing
-    auto = chunk_size < 0
-    target = auto ? DEFAULT_CHUNK_SIZE : chunk_size
-    idxs = map(Base.Fix1(getindex, ir), expr)
-    nverts = length(ir)
-    visited = falses(nverts)
-    reachable = Int32[]
-    for idx in idxs
-        visited[idx] && continue
-        SU.get_reachability!(reachable, ir, idx; visited)
-        visited[idx] = true
-        push!(reachable, idx)
-    end
-    total = length(reachable)
-    total > (auto ? DEFAULT_CHUNK_THRESHOLD : target) || return nothing
-
-    ranges = UnitRange{Int}[]
-    chunked = 0
-    start = 1
-    empty!(reachable)
-    fill!(visited, false)
-    for (i, idx) in enumerate(idxs)
-        if !visited[idx]
-            SU.get_reachability!(reachable, ir, idx; visited)
-            visited[idx] = true
-            push!(reachable, idx)
-        end
-        if length(reachable) >= target || i == length(idxs)
-            push!(ranges, start:i)
-            chunked += length(reachable)
-            start = i + 1
-            empty!(reachable)
-            fill!(visited, false)
-        end
-    end
-    length(ranges) > 1 || return nothing
-    # Helpers recompute the statements shared between slices.
-    auto && chunked > DEFAULT_MAX_CHUNK_DUPLICATION * total && return nothing
-    return ranges
-end
-
-# Combine the helper functions `helpers` (generated anonymous `:function` expressions with the
-# same signature) into one function with that signature. The in-place version calls each
-# helper in turn and returns `out`, the out-of-place version `vcat`s the results of the helpers.
-function _call_chunks(helpers::Vector{Expr}, iip::Bool)
-    signature = helpers[1].args[1]
-    all(arg -> arg isa Symbol, signature.args) || return nothing
-    body = Expr(:block)
-    results = Expr(:call, :vcat)
-    for helper in helpers
-        call = Expr(:call, helper)
-        append!(call.args, signature.args)
-        push!(iip ? body.args : results.args, call)
-    end
-    push!(body.args, iip ? signature.args[1] : results)
-    return Expr(:function, signature, body)
-end
-
-# Build `expr` as the `chunk_ranges` slices, each by a recursive call of
-# `build_function_wrapper` that makes its own minimal IR, and combine the helpers. Returns
-# `nothing` if the helpers cannot be combined. The out-of-place function is the `vcat` of the
-# slices only if the container type is given explicitly as a plain `Array`; otherwise it is the
-# ordinary whole-function one, since its container is decided by the runtime arguments and
-# `vcat` of the slices would not preserve it (it is only compiled if called).
-function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chunk_ranges)
-    vcat_oop = opts.output_type !== nothing || opts.codegen.similarto !== nothing
-    helper_iip_config = (vcat_oop, true)
-    oop_helpers = Expr[]
-    iip_helpers = Expr[]
-    for range in chunk_ranges
-        helper_opts = setproperties(
-            opts, (;
-                chunk_size = 0, require_chunking = false,
-                codegen = setproperties(
-                    opts.codegen, (; outputidxs = opts.codegen.outputidxs === nothing ? collect(range) : opts.codegen.outputidxs[range],
-                        iip_config = helper_iip_config)
-                ),
-            )
-        )
-        oop, iip = build_function_wrapper(sys, expr[range], args, helper_opts)
-        vcat_oop && push!(oop_helpers, oop)
-        push!(iip_helpers, iip)
-    end
-    iip = _call_chunks(iip_helpers, true)
-    iip === nothing && return nothing
-    if vcat_oop
-        oop = _call_chunks(oop_helpers, false)
-    else
-        whole_opts = setproperties(
-            opts, (;
-                chunk_size = 0, require_chunking = false,
-                codegen = setproperties(opts.codegen, (; iip_config = (true, false))),
-            )
-        )
-        oop = build_function_wrapper(sys, expr, args, whole_opts)[1]
-    end
-    oop === nothing && return nothing
-    return oop, iip
-end
+include("shared_chunking.jl")
 
 """
     build_function_wrapper(sys::AbstractSystem, expr, args, opts::BuildFunctionWrapperOptions)
@@ -1020,9 +928,8 @@ Base.@nospecializeinfer function build_function_wrapper(
     (;
         p_start, p_end, compress_args, non_standard_param_layout, u_arg, wrap_delays,
         histfn_symbolic, create_bindings, output_type, mkarray, wrap_mtkparameters,
-        extra_assignments, n_param_buffers, chunk_size, require_chunking,
+        extra_assignments, n_param_buffers, chunk_size, chunk_eltype, require_chunking,
     ) = opts
-    orig_args = args
     # Resolve the `sys`/`args`-dependent defaults (left as `nothing` when constructing the
     # options without a `sys` in scope). `length(args)` here is the original argument count,
     # before `wrap_delays` may insert the history-function argument below.
@@ -1085,9 +992,8 @@ Base.@nospecializeinfer function build_function_wrapper(
         SU.populate_ir!(ir, subexpr)
     end
 
-    # A very large function is split into helpers that each fill a slice of the output, decided
-    # here from the reachable statements, before any of the work below is done on the whole
-    # function. The chunked in-place function requires that `out` does not alias any input.
+    # Eligibility is decided here; partition only after the ordinary wrapper and
+    # codegen transforms, so helpers share one emitted statement stream.
     can_chunk = (expr isa AbstractVector{SymbolicT} || (expr isa AbstractVector && isempty(expr))) && opts.codegen.iip_config == (true, true) && !wrap_delays &&
         !create_bindings && isempty(compress_args) && isempty(extra_assignments) &&
         pref === nothing && all(==(identity), opts.codegen.wrap_code) &&
@@ -1097,18 +1003,12 @@ Base.@nospecializeinfer function build_function_wrapper(
         _is_plain_array_type(opts.codegen.similarto)
     require_chunking && !can_chunk && throw(ArgumentError(
         "require_chunking: unsupported output shape ($(typeof(expr))), container, indexing or code-generation options"))
+    do_chunk = false
     if chunk_size != 0 && can_chunk
-        chunk_ranges = _chunk_ranges(ir, expr, chunk_size)
-        if chunk_ranges !== nothing
-            require_chunking && output_type === nothing && opts.codegen.similarto === nothing &&
-                throw(ArgumentError("require_chunking: specify a plain Array container to chunk both function variants"))
-            chunked = _build_chunked(sys, expr, orig_args, opts, chunk_ranges)
-            chunked === nothing || return chunked
-            require_chunking && throw(ArgumentError("require_chunking: helper signatures cannot be combined"))
-        elseif require_chunking && !isempty(expr)
-            threshold = chunk_size < 0 ? DEFAULT_CHUNK_THRESHOLD : chunk_size
-            length(SU.subset_ir(ir, expr)) > threshold && throw(ArgumentError(
-                "require_chunking: the existing planner cannot split this output, or automatic mode declined duplication"))
+        threshold = chunk_size < 0 ? DEFAULT_CHUNK_THRESHOLD : chunk_size
+        do_chunk = length(SU.subset_ir(ir, expr)) > threshold
+        if do_chunk && output_type === nothing && opts.codegen.similarto === nothing
+            require_chunking && throw(ArgumentError("require_chunking: specify a plain Array container to chunk both function variants"))
         end
     end
 
@@ -1237,6 +1137,13 @@ Base.@nospecializeinfer function build_function_wrapper(
     # rest (`nanmath`, `checkbounds`, `iip_config`, ...), so `codegen_function` still sees a
     # single concrete `CodegenFunctionOptions` type and is compiled once.
     codegen_options = setproperties(opts.codegen, (; wrap_code, similarto, optimize))
+    if do_chunk
+        target = chunk_size < 0 ? DEFAULT_CHUNK_SIZE : chunk_size
+        pair = _shared_chunk_codegen(ir, expr, args, codegen_options, target, chunk_eltype, require_chunking)
+        require_chunking && !all(_is_shared_chunk_expr, pair) && throw(ArgumentError(
+            "require_chunking: unsupported scope control/quote or no safe boundary (non-scalar live temporaries)"))
+        return pair
+    end
     return Symbolics.codegen_function(ir, expr, args, codegen_options)
 end
 
@@ -1271,10 +1178,15 @@ function GeneratedFunctionWrapper{P}(foop::O, fiip::I) where {P, O, I}
     return GeneratedFunctionWrapper{_gfw_params_type(P), O, I}(foop, fiip)
 end
 
-# The wrapped functions are stateless generated functions, so there is nothing to
-# deep-copy. Overriding this as the identity avoids `deepcopy` recursing into the
-# function internals, which improves `juliac` trimmability.
-Base.deepcopy_internal(gfw::GeneratedFunctionWrapper, ::IdDict) = gfw
+# Ordinary generated functions remain stateless. Chunked evaluators own scratch,
+# so their wrappers must copy it rather than sharing a mutable evaluation buffer.
+function Base.deepcopy_internal(gfw::GeneratedFunctionWrapper{P}, dict::IdDict) where {P}
+    if gfw.f_oop isa SharedChunkFunction || gfw.f_iip isa SharedChunkFunction
+        return GeneratedFunctionWrapper{P}(
+            Base.deepcopy_internal(gfw.f_oop, dict), Base.deepcopy_internal(gfw.f_iip, dict))
+    end
+    return gfw
+end
 
 function GeneratedFunctionWrapper{P}(::Type{Val{true}}, foop, fiip; kwargs...) where {P}
     return :($(GeneratedFunctionWrapper{_gfw_params_type(P)})($foop, $fiip))
