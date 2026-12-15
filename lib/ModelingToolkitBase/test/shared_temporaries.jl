@@ -2,6 +2,12 @@ using ModelingToolkitBase, ForwardDiff, Serialization, Test
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 import ModelingToolkitBase as MTKB
 
+# A module of its own, to evaluate generated chunk expressions outside ModelingToolkitBase.
+module ChunkEvalTarget
+import ModelingToolkitBase
+ModelingToolkitBase.RuntimeGeneratedFunctions.init(@__MODULE__)
+end
+
 function warmed_allocations(f::F, out, args...) where {F}
     f(out, args...)
     @allocated f(out, args...)
@@ -994,4 +1000,65 @@ end
     @test MTKB._read_chunk(s32, 1) === 2.0f0
     @test_throws InexactError MTKB._write_chunk!(s32, 1, 0.1)
     @test_throws InexactError MTKB._write_chunk!(s32, 1, 2^30 + 1)
+end
+
+@testset "chunk scratch is built without evaluating code" begin
+    fn = :(function (out, x, p)
+        a = sin(x)
+        b = a * p
+        c = cos(b) + a
+        out[1] = c
+        out
+    end)
+    types = Dict{Symbol, Any}(:a => Real, :b => Real, :c => Real)
+    chunked = MTKB._shared_chunk_expr(fn, types, 1, Float32, false, true)
+    scratch_expr = chunked.args[3]
+    @test Meta.isexpr(scratch_expr, :call)
+    @test scratch_expr.args[1] === GlobalRef(MTKB, :_make_chunk_scratch)
+    @test all(a -> a isa Union{Type, Int, Tuple}, scratch_expr.args[2:end])
+    @test MTKB._chunk_scratch_from_expr(scratch_expr).real isa Vector{Float32}
+    @test_throws ArgumentError MTKB._chunk_scratch_from_expr(:(error("not a scratch")))
+    # Evaluated into another module, as a generated function, each evaluation has its own scratch.
+    f = MTKB.eval_or_rgf(chunked; eval_expression = true, eval_module = ChunkEvalTarget)
+    g = MTKB.eval_or_rgf(chunked; eval_expression = false, eval_module = ChunkEvalTarget)
+    h = MTKB.eval_or_rgf(chunked; eval_expression = false, eval_module = ChunkEvalTarget)
+    @test f isa MTKB.SharedChunkFunction && g isa MTKB.SharedChunkFunction
+    @test f.scratch.real isa Vector{Float32}
+    @test g.scratch.real !== h.scratch.real
+    reference = MTKB.eval_or_rgf(fn)
+    for x in (0.3f0, ForwardDiff.Dual(0.3f0, 1.0f0))
+        out, expected = similar([x]), similar([x])
+        Base.invokelatest(reference, expected, x, 0.7f0)
+        for e in (f, g)
+            Base.invokelatest(e, out, x, 0.7f0)
+            @test isequal(out, expected)
+        end
+    end
+end
+
+@testset "deepcopy records chunked evaluators and their wrappers" begin
+    fn = :(function (out, x, p)
+        a = sin(x)
+        b = a * p
+        c = cos(b) + a
+        out[1] = c
+        out
+    end)
+    types = Dict{Symbol, Any}(:a => Real, :b => Real, :c => Real)
+    f = MTKB.eval_or_rgf(MTKB._shared_chunk_expr(fn, types, 1, Float64, false, true))
+    @test f isa MTKB.SharedChunkFunction
+    # An evaluator reached twice is copied once, with scratch of its own.
+    a, b = deepcopy((f, f))
+    @test a === b
+    @test a.scratch.real !== f.scratch.real && a.f === f.f
+    # A wrapper of a chunked evaluator is copied and recorded, so the copies stay shared.
+    gfw = MTKB.GeneratedFunctionWrapper{(2, 3, true)}(f, f)
+    w1, w2 = deepcopy((gfw, gfw))
+    @test w1 === w2 && w1 !== gfw
+    @test w1.f_oop === w1.f_iip
+    @test w1.f_iip.scratch.real !== f.scratch.real
+    # A wrapper of stateless functions is itself.
+    plain = MTKB.GeneratedFunctionWrapper{(2, 3, true)}(sin, cos)
+    @test deepcopy(plain) === plain
+    @test deepcopy((plain, plain)) === (plain, plain)
 end

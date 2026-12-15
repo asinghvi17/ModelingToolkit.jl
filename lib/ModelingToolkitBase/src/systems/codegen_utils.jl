@@ -367,9 +367,11 @@ function eval_or_rgf(
         compiler_options::CompilerOptions = CompilerOptions()
     )
     if _is_shared_chunk_expr(expr)
+        # The scratch is plain data described by literal arguments: construct it directly
+        # rather than evaluating code in this (possibly precompiling) module.
         return SharedChunkFunction(
             eval_or_rgf(expr.args[2]; eval_expression, eval_module, compiler_options),
-            Core.eval(@__MODULE__, expr.args[3]))
+            _chunk_scratch_from_expr(expr.args[3]))
     end
     if _has_options(compiler_options)
         if _COMPILER_OPTIONS_SUPPORTED
@@ -1181,11 +1183,12 @@ end
 # Ordinary generated functions remain stateless. Chunked evaluators own scratch,
 # so their wrappers must copy it rather than sharing a mutable evaluation buffer.
 function Base.deepcopy_internal(gfw::GeneratedFunctionWrapper{P}, dict::IdDict) where {P}
+    haskey(dict, gfw) && return dict[gfw]::GeneratedFunctionWrapper
     if gfw.f_oop isa SharedChunkFunction || gfw.f_iip isa SharedChunkFunction
-        return GeneratedFunctionWrapper{P}(
+        return dict[gfw] = GeneratedFunctionWrapper{P}(
             Base.deepcopy_internal(gfw.f_oop, dict), Base.deepcopy_internal(gfw.f_iip, dict))
     end
-    return gfw
+    return dict[gfw] = gfw
 end
 
 function GeneratedFunctionWrapper{P}(::Type{Val{true}}, foop, fiip; kwargs...) where {P}

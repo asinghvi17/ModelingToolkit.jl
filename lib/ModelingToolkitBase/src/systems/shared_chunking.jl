@@ -10,8 +10,10 @@ An evaluator with scratch allocated once at construction. Base values are packed
 in their own vector; reserved partials are separate, so scalar calls do not stride
 through unused derivative storage. Each evaluator owns its
 buffers: simultaneous or recursive calls of the same object are unsupported. `copy`
-gives an evaluator with scratch of its own for independent calls (one per instance or
-thread). Scalar and ForwardDiff dual values use
+and `deepcopy` each give an evaluator with scratch of its own for independent calls
+(one per instance or thread); `deepcopy` of an object holding the evaluator, such as a
+`GeneratedFunctionWrapper` or a SciML function, copies its scratch the same way. Scalar
+and ForwardDiff dual values use
 preallocated base-value/partial slots and a scalar/dual tag, preserving their exact
 original types across helpers. Ordinary `chunk_eltype=Float64` reserves 15 partials
 per real slot. A concrete dual `chunk_eltype` reserves its width and base type.
@@ -46,6 +48,30 @@ Base.copy(f::SharedChunkFunction) = SharedChunkFunction(f.f, _fresh_chunk_scratc
 _fresh_chunk_scratch(s::NamedTuple) = (; real = zero(s.real), partials = zero(s.partials),
     dual = zero(s.dual), int = zero(s.int), bool = zero(s.bool),
     arrays = Vector{Any}(undef, length(s.arrays)), objects = map(r -> typeof(r)(nothing), s.objects))
+
+# `deepcopy` gives the same independent evaluator as `copy`: fresh scratch, the (stateless)
+# evaluator shared. It is recorded in the dict so an evaluator reached twice is copied once.
+function Base.deepcopy_internal(f::SharedChunkFunction, dict::IdDict)
+    haskey(dict, f) && return dict[f]::SharedChunkFunction
+    return dict[f] = copy(f)
+end
+
+# The scratch of an evaluator: buffers of the given sizes, and an empty typed reference
+# for each slot type in `object_types`. The emitted constructor expression calls this with
+# literal arguments, so `eval_or_rgf` builds the scratch by calling it directly.
+function _make_chunk_scratch(::Type{B}, max_partials::Int, nreal::Int, nint::Int, nbool::Int,
+        narrays::Int, object_types::Tuple) where {B}
+    return (; real = zeros(B, nreal), partials = zeros(B, max_partials, nreal),
+        dual = zeros(Bool, nreal), int = zeros(Int, nint), bool = zeros(Bool, nbool),
+        arrays = Vector{Any}(undef, narrays),
+        objects = map(T -> Ref{Union{Nothing, T}}(nothing), object_types))
+end
+
+function _chunk_scratch_from_expr(ex)
+    Meta.isexpr(ex, :call) && ex.args[1] === GlobalRef(@__MODULE__, :_make_chunk_scratch) ||
+        throw(ArgumentError("unexpected shared chunk scratch expression"))
+    return _make_chunk_scratch(ex.args[2:end]...)
+end
 
 # A callable binding's declared type describes a call signature, not the runtime
 # value: `SymbolicUtils.FnType` is an empty marker struct, so it would pass the
@@ -793,14 +819,11 @@ function _shared_chunk_expr(fn, types, target, real_type, suppress_bounds::Bool=
     for (sym, (kind, slot)) in plan.slots
         kind === :object && (object_types[slot] = types[sym])
     end
-    objects = Expr(:tuple, (:(Ref{Union{Nothing,$T}}(nothing)) for T in object_types)...)
-    buffers = :((real=zeros($base_type, $(plan.counts[:real])),
-        partials=zeros($base_type, $max_partials, $(plan.counts[:real])),
-        dual=zeros(Bool, $(plan.counts[:real])),
-        int=zeros(Int, $(plan.counts[:int])),
-        bool=zeros(Bool, $(plan.counts[:bool])),
-        arrays=Vector{Any}(undef, $(plan.counts[:array])),
-        objects=$objects))
+    # Literal arguments only (types and integers), so `eval_or_rgf` can build the scratch
+    # without evaluating code, and every evaluation of the expression gets its own scratch.
+    buffers = Expr(:call, GlobalRef(@__MODULE__, :_make_chunk_scratch), base_type, max_partials,
+        plan.counts[:real], plan.counts[:int], plan.counts[:bool], plan.counts[:array],
+        Tuple(object_types))
     return Expr(:call, GlobalRef(@__MODULE__, :SharedChunkFunction), evaluator, buffers)
 end
 
