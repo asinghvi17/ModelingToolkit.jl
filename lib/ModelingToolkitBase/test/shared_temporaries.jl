@@ -947,3 +947,51 @@ end
         @test Base.invokelatest(warmed_array_allocations,g,b,y,q)==0
     end
 end
+
+@testset "integer and Bool values of real temporaries cross a cut" begin
+    # `ifelse(c, 0, x)`: a real-symtype temporary that holds an `Int` (or a `Bool`) on one
+    # branch, live across a cut. It is stored as the base type, exactly.
+    fn = :(function (out, x, p)
+        local var"##cse#1" = x > p
+        local var"##cse#2" = ifelse(var"##cse#1", 0, sin(x))
+        local var"##cse#3" = ifelse(var"##cse#1", true, cos(x))
+        local var"##cse#4" = sin(p) * p
+        local var"##cse#5" = var"##cse#4" + p
+        out[1] = var"##cse#2" + var"##cse#5"
+        out[2] = var"##cse#3" * var"##cse#5"
+        out
+    end)
+    types = Dict{Symbol, Any}(Symbol("##cse#1") => Bool, Symbol("##cse#2") => Real,
+        Symbol("##cse#3") => Real, Symbol("##cse#4") => Real, Symbol("##cse#5") => Real)
+    chunked = MTKB._shared_chunk_expr(fn, types, 1, Float64, false, true)
+    @test MTKB._is_shared_chunk_expr(chunked)
+    reference = MTKB.eval_or_rgf(fn)
+    f = MTKB.eval_or_rgf(chunked)
+    for x in (0.9, 0.3, ForwardDiff.Dual(0.9, (1.0, 2.0)), ForwardDiff.Dual(0.3, (1.0, 2.0)))
+        out, expected = zeros(typeof(x), 2), zeros(typeof(x), 2)
+        Base.invokelatest(reference, expected, x, 0.7)
+        Base.invokelatest(f, out, x, 0.7)
+        @test isequal(out, expected)
+    end
+
+    # The conversion itself: exact for integers, Bools and lower-precision floats, an
+    # `InexactError` when the base type cannot hold the value.
+    data = (; real = zeros(1), partials = zeros(2, 1), dual = zeros(Bool, 1))
+    s = MTKB.SharedChunkScratch{ForwardDiff.Dual{Nothing, Float64, 2}, typeof(data)}(data)
+    MTKB._write_chunk!(s, 1, 3)
+    @test MTKB._read_chunk(s, 1) === 3.0
+    MTKB._write_chunk!(s, 1, true)
+    @test MTKB._read_chunk(s, 1) === 1.0
+    MTKB._write_chunk!(s, 1, 0.5f0)
+    @test MTKB._read_chunk(s, 1) === 0.5
+    MTKB._write_chunk!(s, 1, NaN32)
+    @test isnan(MTKB._read_chunk(s, 1))
+    MTKB._write_chunk!(s, 1, ForwardDiff.Dual{Nothing}(0.5, 1.0, 2.0))
+    @test MTKB._read_chunk(s, 1) === ForwardDiff.Dual{Nothing}(0.5, 1.0, 2.0)
+    data32 = (; real = zeros(Float32, 1), partials = zeros(Float32, 2, 1), dual = zeros(Bool, 1))
+    s32 = MTKB.SharedChunkScratch{Nothing, typeof(data32)}(data32)
+    MTKB._write_chunk!(s32, 1, 2)
+    @test MTKB._read_chunk(s32, 1) === 2.0f0
+    @test_throws InexactError MTKB._write_chunk!(s32, 1, 0.1)
+    @test_throws InexactError MTKB._write_chunk!(s32, 1, 2^30 + 1)
+end

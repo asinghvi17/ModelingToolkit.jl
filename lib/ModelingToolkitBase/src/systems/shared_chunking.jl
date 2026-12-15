@@ -125,6 +125,17 @@ Base.@constprop :none @inline function _write_chunk!(scratch::SharedChunkScratch
             data.partials[i, slot] = ForwardDiff.partials(value, i)
         end
         data.dual[slot] = true
+    elseif value isa Real && !(value isa ForwardDiff.Dual)
+        # A real-typed temporary can hold another real type at run time, e.g. the `Int` or
+        # `Bool` branch of `ifelse(c, 0, x)`, or a lower-precision float. Store it as the base
+        # type when that conversion is exact; the next helper then reads it as that type.
+        B = eltype(data.real)
+        converted = B(value)
+        # `isequal`, not `==`, so that a NaN converts
+        isequal(converted, value) ||
+            throw(InexactError(:shared_chunk_scratch, B, value))
+        data.real[slot] = converted
+        data.dual[slot] = false
     else
         throw(TypeError(:shared_chunk_scratch, "stored scalar type", Union{eltype(data.real), D}, value))
     end
