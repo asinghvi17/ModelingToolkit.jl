@@ -496,6 +496,30 @@ end
     @test_throws ArgumentError Base.invokelatest(candidate, zeros(2), [0.2, 0.3], p)
 end
 
+@testset "cache allocator matrices are concrete and allocation free" begin
+    w = MTKB.DiffCacheAllocatorAPIWrapper(MTKB.DiffCache(zeros(6)))
+    alloc(w::W, r, sz) where {W} = @allocated w(r, sz)
+    A = w(1.0, (2, 3))
+    @test A isa Matrix{Float64}
+    # The same matrix on every call, sharing the cache's memory, and no allocation once made.
+    @test w(1.0, (2, 3)) === A
+    @test alloc(w, 1.0, (2, 3)) == 0
+    A[2, 3] = 7.0
+    @test MTKB.get_tmp(w.cache, 0.0)[6] == 7.0
+    @test w(1.0, (3, 2)) isa Matrix{Float64} && size(w(1.0, (3, 2))) == (3, 2)
+    @test alloc(w, 1.0, (3, 2)) == 0
+    # A vector is the buffer itself.
+    @test w(1.0, (6,)) === MTKB.get_tmp(w.cache, 0.0)
+    @test alloc(w, 1.0, (6,)) == 0
+    # A copy keeps writing into its own buffer, never the original's.
+    c = deepcopy(w)
+    c(1.0, (2, 3))[1, 1] = -1.0
+    @test MTKB.get_tmp(c.cache, 0.0)[1] == -1.0 && MTKB.get_tmp(w.cache, 0.0)[1] == 0.0
+    # Under AD, a view of the dual storage, as before.
+    d = w(ForwardDiff.Dual(1.0, 1.0), (2, 3))
+    @test eltype(d) <: ForwardDiff.Dual && !(d isa Array)
+end
+
 @testset "scratch accessors never constant-propagate their slot" begin
     # A const-prop result per literal slot makes inference of large chunked
     # functions quadratic; the result type never depends on the slot.

@@ -1178,7 +1178,15 @@ A wrapper around a `DiffCache` enabling it to be used with SymbolicUtils' `with_
 """
 struct DiffCacheAllocatorAPIWrapper{T}
     cache::DiffCache{Vector{T}, Vector{T}}
+    # The cache's plain buffer as a matrix. A `reshape` of a `Vector` makes a new array object,
+    # so doing it on every call of generated code (the matrix and right-hand side of an inline
+    # linear solve, say) would allocate each time; a vector is the buffer itself, and the
+    # matrix is made once and reused.
+    matrix::Base.RefValue{Matrix{T}}
 end
+
+DiffCacheAllocatorAPIWrapper(cache::DiffCache{Vector{T}, Vector{T}}) where {T} =
+    DiffCacheAllocatorAPIWrapper{T}(cache, Ref(Matrix{T}(undef, 0, 0)))
 
 DiffCacheAllocatorAPIWrapper{T}(dcapiw::DiffCacheAllocatorAPIWrapper{T}) where {T} = dcapiw
 
@@ -1188,6 +1196,25 @@ end
 
 function (dcapiw::DiffCacheAllocatorAPIWrapper)(reference, sz::NTuple{N, Int}) where {N}
     return reshape(get_tmp(dcapiw.cache, reference), sz)
+end
+
+# A `reshape` to the same length still makes a new `Vector`; the buffer itself is that vector.
+function (dcapiw::DiffCacheAllocatorAPIWrapper{T})(reference, sz::NTuple{1, Int}) where {T}
+    buffer = get_tmp(dcapiw.cache, reference)
+    buffer isa Vector{T} && length(buffer) == sz[1] && return buffer
+    return reshape(buffer, sz)
+end
+
+function (dcapiw::DiffCacheAllocatorAPIWrapper{T})(reference, sz::NTuple{2, Int}) where {T}
+    buffer = get_tmp(dcapiw.cache, reference)
+    # A dual reference gets a reinterpreted view of the dual storage instead.
+    buffer isa Vector{T} || return reshape(buffer, sz)
+    matrix = dcapiw.matrix[]
+    # The kept matrix shares the buffer's memory, unless the wrapper was copied without it.
+    size(matrix) == sz && pointer(matrix) == pointer(buffer) && return matrix
+    matrix = reshape(buffer, sz)
+    dcapiw.matrix[] = matrix
+    return matrix
 end
 
 (dcapiw::DiffCacheAllocatorAPIWrapper)(reference) = Base.Fix1(dcapiw, reference)
