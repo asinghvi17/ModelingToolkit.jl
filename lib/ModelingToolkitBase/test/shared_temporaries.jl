@@ -1155,6 +1155,16 @@ end
     @test !ok(:(global a = 1))
     @test !ok(:(for i in 1:3; (a, b) = (i, i); end))
     @test !ok(:(begin a = 1; begin (b, c) = t end end))
+    # updating assignments rebind a plain variable; of an element or a field they mutate
+    for ex in (:(a += x), :(a -= x), :(a *= x), :(a /= x), :(a ^= 2), :(a |= x), :(a &= x), :(a %= 2),
+            :(a <<= 1), :(a //= 2), :(a .= x .+ 1) => true, :(a .+= x) => true,
+            :(out[1] += x) => true, :(c.x *= 2) => true)
+        expr, expected = ex isa Pair ? ex : (ex, false)
+        @test ok(expr) == expected
+    end
+    @test !ok(:(for i in 1:3; a += i; end))
+    @test MTKB._chunk_is_update_head(:+=) && !MTKB._chunk_is_update_head(:(=)) &&
+        !MTKB._chunk_is_update_head(:.+=) && !MTKB._chunk_is_update_head(:(==))
 
     statements(def) = :(function (out, x, p)
         a = sin(x)
@@ -1165,7 +1175,8 @@ end
         out
     end)
     types = Dict{Symbol, Any}(:a => Real, :b => Real, :c => Real, :d => Real)
-    for def in (:((b, e) = (a * p, a)), :(function b(); 1.0; end), :(local b, e))
+    for def in (:((b, e) = (a * p, a)), :(function b(); 1.0; end), :(local b, e),
+            :(begin b = a * p; b += a end), :(begin b = a * p; b *= 2 end))
         fn = statements(def)
         @test MTKB._shared_chunk_expr(fn, types, 1, Float64, false, false) === fn
         @test_throws ArgumentError MTKB._shared_chunk_expr(fn, types, 1, Float64, false, true)

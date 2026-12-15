@@ -620,8 +620,8 @@ end
 
 # The planner tracks a local by its plain `name = value` (or `local name = value`)
 # definition. Other forms that bind names in the function's scope (destructuring
-# `(a, b) = t`, typed `a::T = x`, `local a, b`, named `function f(...)` or `f(x) = ...`,
-# `const`/`global`) are not recognized as definitions, so such a name could be used past a cut
+# `(a, b) = t`, typed `a::T = x`, `local a, b`, updates `a += x`, named `function f(...)` or
+# `f(x) = ...`, `const`/`global`) are not recognized as definitions, so such a name could be used past a cut
 # without a scratch slot. A function containing them is not partitioned. Bindings scoped to a
 # loop, `let`, comprehension or anonymous function do not leak and are allowed.
 function _chunk_definitions_supported(ex)
@@ -646,8 +646,21 @@ function _chunk_definitions_supported(ex)
         return _chunk_definitions_supported(body)
     elseif head in (:const, :global, :struct, :abstract, :primitive, :module, :macro)
         return false
+    elseif _chunk_is_update_head(head)
+        # `a += x` rebinds `a` without a plain definition. An update of an element or a
+        # field (`out[i] += x`) only mutates, like `out[i] = x`.
+        ex.args[1] isa Symbol && return false
     end
     return all(_chunk_definitions_supported, ex.args)
+end
+
+# An updating assignment (`+=`, `-=`, `*=`, `^=`, `|=`, ...; not the dotted forms, which
+# mutate their left-hand side in place and bind nothing).
+function _chunk_is_update_head(head)
+    head isa Symbol || return false
+    s = String(head)
+    return ncodeunits(s) >= 2 && endswith(s, "=") && !startswith(s, ".") &&
+        !(head in (:(=), :(==), :(===), :(!=), :(<=), :(>=), :(=>)))
 end
 
 function _shared_chunk_expr(fn, types, target, real_type, suppress_bounds::Bool=false, strict::Bool=false)
@@ -658,7 +671,7 @@ function _shared_chunk_expr(fn, types, target, real_type, suppress_bounds::Bool=
     end
     if !_chunk_definitions_supported(fn.args[2])
         strict && throw(ArgumentError(
-            "require_chunking: unsupported definition form (destructuring, typed, multi-name `local` or named function)"))
+            "require_chunking: unsupported definition form (destructuring, typed, updating, multi-name `local` or named function)"))
         return fn
     end
     all(x -> x isa Symbol, fn.args[1].args) ||
