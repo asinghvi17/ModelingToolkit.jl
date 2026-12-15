@@ -1,5 +1,6 @@
 using ModelingToolkitBase, ForwardDiff, Serialization, Test
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
+using StaticArrays: SVector
 import ModelingToolkitBase as MTKB
 
 # A module of its own, to evaluate generated chunk expressions outside ModelingToolkitBase.
@@ -1061,4 +1062,119 @@ end
     plain = MTKB.GeneratedFunctionWrapper{(2, 3, true)}(sin, cos)
     @test deepcopy(plain) === plain
     @test deepcopy((plain, plain)) === (plain, plain)
+end
+
+@testset "a constructor with a concrete non-dual eltype converts its own operands" begin
+    # `SVector{3, Float64}` of parameter-only operands, used under a dual state: lifting the
+    # operands to the dual type would make the constructor throw.
+    fn = :(function (out, x, p)
+        local var"##cse#1" = sin(p)
+        local var"##cse#2" = cos(p)
+        local var"##cse#3" = $(SVector{3, Float64})(var"##cse#1", var"##cse#2", p)
+        local var"##cse#4" = sin(x) * var"##cse#1"
+        local var"##cse#5" = var"##cse#4" + sum(var"##cse#3")
+        out[1] = var"##cse#5" * var"##cse#3"[2]
+        out
+    end)
+    types = Dict{Symbol, Any}(Symbol("##cse#", i) => Real for i in (1, 2, 4, 5))
+    types[Symbol("##cse#3")] = SVector{3, Float64}
+    chunked = MTKB._shared_chunk_expr(fn, types, 1, Float64, false, false)
+    @test MTKB._is_shared_chunk_expr(chunked)
+    @test !occursin("_chunk_ad_real", string(chunked))
+    # A constructor without a concrete eltype still lifts its operands.
+    call = MTKB._chunk_nary_call(:($(SVector{3})(y, 2.0, y)), :s, Dict(), Dict{Symbol, Any}(:y => Real))
+    @test count("_chunk_ad_real", string(call)) == 3
+    reference = MTKB.eval_or_rgf(fn)
+    f = MTKB.eval_or_rgf(chunked)
+    jac(e, x) = ForwardDiff.derivative(x -> Base.invokelatest(e, zeros(typeof(x), 1), x, 0.7)[1], x)
+    for x in (0.3, -1.2)
+        @test isequal(jac(f, x), jac(reference, x))
+        out, expected = zeros(1), zeros(1)
+        Base.invokelatest(reference, expected, x, 0.7)
+        Base.invokelatest(f, out, x, 0.7)
+        @test isequal(out, expected)
+    end
+end
+
+@testset "a rematerialized constructor in last position is still returned" begin
+    # The final statement binds a by-value constructor that is rematerialized at its uses; it
+    # is removed from the statements, so its value is returned in its place.
+    fn = :(function (x, p)
+        local var"##cse#1" = sin(x)
+        local var"##cse#2" = var"##cse#1" * p
+        local var"##cse#3" = cos(var"##cse#2") + var"##cse#1"
+        local var"##cse#4" = $(SVector{3})(var"##cse#1", var"##cse#2", var"##cse#3")
+    end)
+    types = Dict{Symbol, Any}(Symbol("##cse#", i) => Real for i in 1:3)
+    types[Symbol("##cse#4")] = SVector{3}
+    chunked = MTKB._shared_chunk_expr(fn, types, 1, Float64, false, true)
+    @test MTKB._is_shared_chunk_expr(chunked)
+    reference = MTKB.eval_or_rgf(fn)
+    f = MTKB.eval_or_rgf(chunked)
+    for x in (0.3, ForwardDiff.Dual(0.3, (1.0, 2.0)))
+        expected = Base.invokelatest(reference, x, 0.7)
+        @test expected isa SVector{3}
+        @test isequal(Base.invokelatest(f, x, 0.7), expected)
+    end
+end
+
+@testset "definition forms the planner does not track are not partitioned" begin
+    ok = MTKB._chunk_definitions_supported
+    @test ok(:(a = sin(x)))
+    @test ok(:(local a = sin(x)))
+    @test ok(:(local a))
+    @test ok(:(out[1] = a))
+    @test ok(:(c.x = a))
+    @test ok(:(map(function (y) z = y; z end, v)))
+    @test ok(:(map(y -> (z = y; z), v)))
+    @test ok(:(for i in 1:3; out[i] = i; end))
+    @test ok(:(let q = 1; q + 1 end))
+    @test ok(:([y for y in v]))
+    @test !ok(:((a, b) = t))
+    @test !ok(:(local a, b))
+    @test !ok(:(local (a, b) = t))
+    @test !ok(:(a::Float64 = x))
+    @test !ok(:(function g(y) y end))
+    @test !ok(:(g(y) = y))
+    @test !ok(:(const a = 1))
+    @test !ok(:(global a = 1))
+    @test !ok(:(for i in 1:3; (a, b) = (i, i); end))
+    @test !ok(:(begin a = 1; begin (b, c) = t end end))
+
+    statements(def) = :(function (out, x, p)
+        a = sin(x)
+        $def
+        c = cos(b) + a
+        d = c * p + b
+        out[1] = d
+        out
+    end)
+    types = Dict{Symbol, Any}(:a => Real, :b => Real, :c => Real, :d => Real)
+    for def in (:((b, e) = (a * p, a)), :(function b(); 1.0; end), :(local b, e))
+        fn = statements(def)
+        @test MTKB._shared_chunk_expr(fn, types, 1, Float64, false, false) === fn
+        @test_throws ArgumentError MTKB._shared_chunk_expr(fn, types, 1, Float64, false, true)
+    end
+    # The same function with a plain definition is partitioned.
+    @test MTKB._is_shared_chunk_expr(MTKB._shared_chunk_expr(statements(:(b = a * p)), types, 1, Float64, false, true))
+end
+
+@testset "helpers keep their noinline annotation under inbounds" begin
+    fn = :(function (out, x, p)
+        a = sin(x)
+        b = a * p
+        c = cos(b) + a
+        out[1] = c
+        out
+    end)
+    types = Dict{Symbol, Any}(:a => Real, :b => Real, :c => Real)
+    for suppress_bounds in (false, true)
+        ex = MTKB._shared_chunk_expr(fn, types, 1, Float64, suppress_bounds, true)
+        helpers = [x.args[1] for x in ex.args[2].args[2].args
+            if Meta.isexpr(x, :call) && Meta.isexpr(x.args[1], :function)]
+        @test length(helpers) > 1
+        # The annotation is the first statement of each helper's body, outside `@inbounds`.
+        @test all(h -> h.args[2].args[1] == Expr(:meta, :noinline), helpers)
+        @test all(h -> Meta.isexpr(h.args[2].args[2], :macrocall) == suppress_bounds, helpers)
+    end
 end

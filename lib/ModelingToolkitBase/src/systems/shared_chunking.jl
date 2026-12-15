@@ -509,6 +509,11 @@ end
 # with an integer branch), so it is the dual type on every path rather than `Union{Int, Dual}`.
 # Without AD the arguments are as they are. The arguments are bound in order first.
 function _chunk_constructor_call(call, scratch, types)
+    # A constructor with a concrete, non-dual element type (`SVector{3, Float64}(a, b, c)`, e.g.
+    # built from parameter-only operands) converts its operands itself; lifting them to the
+    # invocation's dual type would make the call fail under AD.
+    E = eltype(call.args[1])
+    isconcretetype(E) && !(E <: ForwardDiff.Dual) && return call
     bindings = Expr(:block)
     originals = call.args[2:end]
     args = _chunk_bind_operands!(bindings, originals, :c)
@@ -606,10 +611,47 @@ function _chunk_scope_supported(ex, nested=false)
     return all(x -> _chunk_scope_supported(x, child_nested), ex.args)
 end
 
+# The planner tracks a local by its plain `name = value` (or `local name = value`)
+# definition. Other forms that bind names in the function's scope (destructuring
+# `(a, b) = t`, typed `a::T = x`, `local a, b`, named `function f(...)` or `f(x) = ...`,
+# `const`/`global`) are not recognized as definitions, so such a name could be used past a cut
+# without a scratch slot. A function containing them is not partitioned. Bindings scoped to a
+# loop, `let`, comprehension or anonymous function do not leak and are allowed.
+function _chunk_definitions_supported(ex)
+    ex isa Expr || return true
+    head = ex.head
+    head === :quote && return true
+    if head === :(=)
+        lhs = ex.args[1]
+        lhs isa Symbol || Meta.isexpr(lhs, (:ref, :.)) || return false
+        return all(_chunk_definitions_supported, ex.args[2:end])
+    elseif head === :local
+        length(ex.args) == 1 &&
+            (ex.args[1] isa Symbol || Meta.isexpr(ex.args[1], :(=))) || return false
+    elseif head === :function
+        # Only an anonymous `function (args...)`; its body is a scope of its own.
+        return Meta.isexpr(ex.args[1], :tuple)
+    elseif head === :->
+        return true
+    elseif head in (:for, :let, :generator, :comprehension, :while)
+        # The iteration or `let` bindings are scoped to the construct; check its body.
+        body = head === :generator ? ex.args[1] : head === :comprehension ? ex.args[1] : ex.args[end]
+        return _chunk_definitions_supported(body)
+    elseif head in (:const, :global, :struct, :abstract, :primitive, :module, :macro)
+        return false
+    end
+    return all(_chunk_definitions_supported, ex.args)
+end
+
 function _shared_chunk_expr(fn, types, target, real_type, suppress_bounds::Bool=false, strict::Bool=false)
     Meta.isexpr(fn, :function, 2) || throw(ArgumentError("unsupported chunk signature"))
     if !_chunk_scope_supported(fn.args[2])
         strict && throw(ArgumentError("require_chunking: unsupported scope control or quote"))
+        return fn
+    end
+    if !_chunk_definitions_supported(fn.args[2])
+        strict && throw(ArgumentError(
+            "require_chunking: unsupported definition form (destructuring, typed, multi-name `local` or named function)"))
         return fn
     end
     all(x -> x isa Symbol, fn.args[1].args) ||
@@ -702,9 +744,18 @@ function _shared_chunk_expr(fn, types, target, real_type, suppress_bounds::Bool=
             rematerialize[lhs] = _chunk_replace(rhs, rematerialize)
         end
     end
-    filtered = [_chunk_replace(stmt, rematerialize) for stmt in filtered
-        if (asg = _chunk_assignment(stmt); asg === nothing ||
-            !haskey(rematerialize, asg.args[1]))]
+    remaining = Any[]
+    for (index, stmt) in enumerate(filtered)
+        asg = _chunk_assignment(stmt)
+        if asg !== nothing && haskey(rematerialize, asg.args[1])
+            # As for aliases: a removed final statement is still the return value.
+            index == length(filtered) &&
+                push!(remaining, _chunk_replace(rematerialize[asg.args[1]], rematerialize))
+        else
+            push!(remaining, _chunk_replace(stmt, rematerialize))
+        end
+    end
+    filtered = remaining
     # A pre-existing literal object is a reference, not a computation. Bind
     # it once with the wrapper bindings instead of making its uses an opaque
     # live interval. Keep expressions/global lookups in their original order.
@@ -762,7 +813,7 @@ function _shared_chunk_expr(fn, types, target, real_type, suppress_bounds::Bool=
     isempty(prologue_args) || push!(wrapper.args,
         Expr(:(=), bindings, Expr(:tuple, prologue_args...)))
     for range in plan.ranges
-        body = Expr(:block, Expr(:meta, :noinline))
+        body = Expr(:block)
         needed = Set{Symbol}()
         for i in range
             union!(needed, plan.reads[i])
@@ -807,8 +858,10 @@ function _shared_chunk_expr(fn, types, target, real_type, suppress_bounds::Bool=
         end
         # Only the final helper returns the original return expression.
         range === plan.ranges[end] || push!(body.args, nothing)
-        helper_body = suppress_bounds ? Expr(:macrocall,
-            GlobalRef(Base, Symbol("@inbounds")), LineNumberNode(0), body) : body
+        # The `noinline` annotation must be a top-level statement of the helper's body, so it
+        # stays outside `@inbounds`.
+        helper_body = Expr(:block, Expr(:meta, :noinline), suppress_bounds ? Expr(:macrocall,
+            GlobalRef(Base, Symbol("@inbounds")), LineNumberNode(0), body) : body)
         helper = Expr(:function, helper_signature, helper_body)
         push!(wrapper.args, Expr(:call, helper, helper_signature.args...))
     end
