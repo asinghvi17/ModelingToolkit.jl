@@ -9,8 +9,9 @@
 An evaluator with scratch allocated once at construction. Base values are packed
 in their own vector; reserved partials are separate, so scalar calls do not stride
 through unused derivative storage. Each evaluator owns its
-buffers: simultaneous or recursive calls of the same object are unsupported. Copy
-it with `deepcopy` for independent calls. Scalar and ForwardDiff dual values use
+buffers: simultaneous or recursive calls of the same object are unsupported. `copy`
+gives an evaluator with scratch of its own for independent calls (one per instance or
+thread). Scalar and ForwardDiff dual values use
 preallocated base-value/partial slots and a scalar/dual tag, preserving their exact
 original types across helpers. Ordinary `chunk_eltype=Float64` reserves 15 partials
 per real slot. A concrete dual `chunk_eltype` reserves its width and base type.
@@ -34,6 +35,17 @@ struct SharedChunkFunction{F, S} <: Function
     f::F
     scratch::S
 end
+
+"""
+    copy(f::SharedChunkFunction)
+
+The evaluator of `f` with fresh scratch of the same sizes and type, so the copy and `f` can be
+called independently. The evaluator itself is shared, not copied.
+"""
+Base.copy(f::SharedChunkFunction) = SharedChunkFunction(f.f, _fresh_chunk_scratch(f.scratch))
+_fresh_chunk_scratch(s::NamedTuple) = (; real = zero(s.real), partials = zero(s.partials),
+    dual = zero(s.dual), int = zero(s.int), bool = zero(s.bool),
+    arrays = Vector{Any}(undef, length(s.arrays)), objects = map(r -> typeof(r)(nothing), s.objects))
 
 # A callable binding's declared type describes a call signature, not the runtime
 # value: `SymbolicUtils.FnType` is an empty marker struct, so it would pass the

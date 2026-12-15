@@ -898,3 +898,52 @@ end
     @test MTKB._chunk_ad_real(scratch, ForwardDiff.Dual{Nothing}(0.5, 1.0, 2.0)) === ForwardDiff.Dual{Nothing}(0.5, 1.0, 2.0)
     @test MTKB._chunk_ad_real(MTKB.SharedChunkScratch{Nothing, Nothing}(nothing), 3) === 3
 end
+
+@testset "copy gives an evaluator with scratch of its own" begin
+    fn=:(function (out,x,p)
+        config=identity(p)
+        dims=(length(out),)
+        offset=(config.scale,2)
+        a=sin(x)
+        b=a+x
+        c=b-offset[1]*offset[2]
+        out[dims[1]]=c+config.scale
+        out
+    end)
+    T=NamedTuple{(:scale,),Tuple{Float64}}
+    types=Dict{Symbol,Any}(:config=>T,:dims=>Tuple{Int},:offset=>Tuple{Float64,Int},:a=>Real,:b=>Real,:c=>Real)
+    f=MTKB.eval_or_rgf(MTKB._shared_chunk_expr(fn,types,2,Float64,false,true))
+    reference=Core.eval(@__MODULE__,fn)
+    g=copy(f)
+    # The same evaluator and scratch type, with buffers of its own of the same sizes.
+    @test typeof(g)===typeof(f)
+    @test g.f===f.f
+    @test !isempty(f.scratch.real)
+    # `_fresh_chunk_scratch` builds each field by name: the scratch has exactly these, so a field
+    # added to it fails here until the copy makes it too. Every field of the copy is its own.
+    @test fieldnames(typeof(f.scratch))==(:real,:partials,:dual,:int,:bool,:arrays,:objects)
+    @test fieldnames(typeof(g.scratch))==fieldnames(typeof(f.scratch))
+    for k in fieldnames(typeof(f.scratch))
+        a,b=getfield(g.scratch,k),getfield(f.scratch,k)
+        @test length(a)==length(b) && (!(a isa AbstractArray) || size(a)==size(b))
+        @test a!==b
+    end
+    @test length(g.scratch.objects)==length(f.scratch.objects)==3
+    @test all(a!==b for (a,b) in zip(g.scratch.objects,f.scratch.objects))
+    # Calls of the two interleaved, at different points: each equals the reference, and a call of
+    # one leaves the other's scratch as it was.
+    for (x,y) in ((0.3,-1.1),(ForwardDiff.Dual(0.3,(1.0,-0.5)),ForwardDiff.Dual(-1.1,(0.5,2.0))))
+        p,q=(;scale=0.7),(;scale=-0.2)
+        a,b,ea,eb=similar([x]),similar([y]),similar([x]),similar([y])
+        Base.invokelatest(reference,ea,x,p)
+        Base.invokelatest(reference,eb,y,q)
+        Base.invokelatest(f,a,x,p)
+        real_f,partials_f=copy(f.scratch.real),copy(f.scratch.partials)
+        Base.invokelatest(g,b,y,q)
+        @test f.scratch.real==real_f && f.scratch.partials==partials_f
+        @test g.scratch.real!=real_f
+        Base.invokelatest(f,a,x,p)
+        @test isequal(a,ea) && isequal(b,eb)
+        @test Base.invokelatest(warmed_array_allocations,g,b,y,q)==0
+    end
+end
