@@ -542,7 +542,10 @@ end
 
 function _shared_chunk_expr(fn, types, target, real_type, suppress_bounds::Bool=false, strict::Bool=false)
     Meta.isexpr(fn, :function, 2) || throw(ArgumentError("unsupported chunk signature"))
-    _chunk_scope_supported(fn.args[2]) || return fn
+    if !_chunk_scope_supported(fn.args[2])
+        strict && throw(ArgumentError("require_chunking: unsupported scope control or quote"))
+        return fn
+    end
     all(x -> x isa Symbol, fn.args[1].args) ||
         throw(ArgumentError("unsupported chunk arguments"))
     statements = _chunk_flatten!(Any[], fn.args[2])
@@ -668,9 +671,12 @@ function _shared_chunk_expr(fn, types, target, real_type, suppress_bounds::Bool=
     end
     unique!(prologue_args)
     plan = _shared_chunk_plan(filtered, types, target)
-    length(plan.ranges) > 1 || return fn
     strict && any(r -> length(r) > target, plan.ranges) && throw(ArgumentError(
         "require_chunking: an opaque live interval exceeds chunk_size; no bounded partition is supported"))
+    # One range within the bound: the statements fit one chunk, so the function stays whole,
+    # strictly chunked or not. (The size estimate that selects chunking counts the IR before the
+    # optimization rules, aliases and literal bindings are taken out, so this happens.)
+    length(plan.ranges) > 1 || return fn
     # Only the helpers' statements: the wrapper's bindings reach the helpers as they are.
     filtered = _chunk_dense_buffers(filtered, _chunk_allocations([prologue; filtered]))
     used_bindings = Set{Symbol}()

@@ -69,6 +69,37 @@ end
     @test count_helpers(build_rhs(sys, first(rhss); chunk_size = 1)[2]) == 0
 end
 
+@testset "require_chunking keeps a function that fits one chunk whole" begin
+    # The IR size that selects chunking exceeds chunk_size before the chunker drops aliases and
+    # literal bindings, so for some sizes the remaining statements fit one chunk.
+    small = ring_system(4; name = :small_ring)
+    small_rhss = [eq.rhs for eq in equations(small)]
+    small_p = MTKB.MTKParameters(small, [only(parameters(small)) => 0.7])
+    small_u = [0.1, -0.2, 0.3, 0.4]
+    expected = zeros(4)
+    run_expr(build_rhs(small, small_rhss; chunk_size = 0)[2], expected, small_u, small_p, 0.0)
+    whole = 0
+    for c in 1:80
+        oop, iip = build_rhs(small, small_rhss; chunk_size = c, require_chunking = true, output_type = Array)
+        whole += !MTKB._is_shared_chunk_expr(iip)
+        du = zeros(4)
+        run_expr(iip, du, small_u, small_p, 0.0)
+        @test du == expected
+        @test run_expr(oop, small_u, small_p, 0.0) == expected
+    end
+    @test whole > 0
+    # Strictness still applies to what cannot be bounded.
+    statements = :(function (out, x)
+        var"##cse#1" = [x]
+        var"##cse#2" = sin(x)
+        var"##cse#3" = var"##cse#2" + x
+        out[1] = var"##cse#1"[1] + var"##cse#3"
+        out
+    end)
+    @test_throws ArgumentError MTKB._shared_chunk_expr(statements,
+        Dict{Symbol, Any}(Symbol("##cse#2") => Real, Symbol("##cse#3") => Real), 1, Float64, false, true)
+end
+
 @testset "small shared expressions split without duplicated dependency cones" begin
     # every output reads the same large subexpression, so the helpers would each redo it
     @variables y(t)[1:20]

@@ -1139,10 +1139,10 @@ Base.@nospecializeinfer function build_function_wrapper(
     codegen_options = setproperties(opts.codegen, (; wrap_code, similarto, optimize))
     if do_chunk
         target = chunk_size < 0 ? DEFAULT_CHUNK_SIZE : chunk_size
-        pair = _shared_chunk_codegen(ir, expr, args, codegen_options, target, chunk_eltype, require_chunking)
-        require_chunking && !all(_is_shared_chunk_expr, pair) && throw(ArgumentError(
-            "require_chunking: unsupported scope control/quote or no safe boundary (non-scalar live temporaries)"))
-        return pair
+        # With `require_chunking`, the chunker throws for a function it cannot bound (an
+        # unsupported scope, or an opaque live interval over `chunk_size`); a function it returns
+        # whole fits one chunk.
+        return _shared_chunk_codegen(ir, expr, args, codegen_options, target, chunk_eltype, require_chunking)
     end
     return Symbolics.codegen_function(ir, expr, args, codegen_options)
 end
