@@ -74,9 +74,11 @@ end
     @test !any(p -> p.f.f.f_iip isa ModelingToolkitBase.SharedChunkFunction, p0.probs)
     @test all(p -> p.f.f.f_iip isa ModelingToolkitBase.SharedChunkFunction, p1.probs)
     @test solve(p1, NewtonRaphson()).u == solve(p0, NewtonRaphson()).u
-    # The cache writer's output (a tuple of buffers) cannot be partitioned: under
-    # `require_chunking` it throws rather than staying whole.
-    @test_throws ArgumentError SCCNonlinearProblem(chunkmodel, op; chunk_size = 1, require_chunking = true)
+    # Under `require_chunking` the blocks are chunked; the cache writer, built out-of-place
+    # only, is a helper that stays whole without error.
+    p2 = SCCNonlinearProblem(chunkmodel, op; chunk_size = 1, require_chunking = true)
+    @test all(p -> p.f.f.f_iip isa ModelingToolkitBase.SharedChunkFunction, p2.probs)
+    @test solve(p2, NewtonRaphson()).u == solve(p0, NewtonRaphson()).u
 end
 
 @testset "sorted_incidence_matrix column permutation" begin

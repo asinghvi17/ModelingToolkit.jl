@@ -1,4 +1,7 @@
 using ModelingToolkitBase, ForwardDiff, Test
+using OrdinaryDiffEqRosenbrock, OrdinaryDiffEqNonlinearSolve
+using StaticArrays: SVector
+import SciMLBase
 using ModelingToolkitBase: t_nounits as t, D_nounits as D
 import ModelingToolkitBase as MTKB
 
@@ -217,8 +220,12 @@ end
     @test J == Jexpected
     @test f.jac(ru, rp, 0.0) == Jexpected
 
-    # `require_chunking` without a plain `Array` container cannot chunk both variants
-    @test_throws ArgumentError ODEFunction(rsys; chunk_size = 50, require_chunking = true)
+    # `require_chunking` guarantees the in-place variant; with an inferred container the
+    # out-of-place variant stays whole, without error
+    finf = ODEFunction(rsys; chunk_size = 50, require_chunking = true)
+    @test finf.f.f_iip isa MTKB.SharedChunkFunction
+    @test !(finf.f.f_oop isa MTKB.SharedChunkFunction)
+    @test finf.f(ru, rp, 0.0) == expected
     freq = ODEFunction(rsys; chunk_size = 50, require_chunking = true, similarto = Array)
     @test freq.f.f_iip isa MTKB.SharedChunkFunction
     @test freq.f.f_oop isa MTKB.SharedChunkFunction
@@ -271,12 +278,35 @@ end
     @test ofc.chunk_size === nothing && !ofc.require_chunking
 end
 
-@testset "require_chunking throws only for a large function it cannot split" begin
-    # a scalar output below the threshold stays whole
-    @test count_helpers(build_rhs(sys, first(rhss); chunk_size = 10^6, require_chunking = true)[2]) == 0
-    # above it, an unsupported shape or container is an error rather than a silent fallback
-    @test_throws ArgumentError build_rhs(sys, first(rhss); chunk_size = 1, require_chunking = true)
-    @test_throws ArgumentError build_rhs(sys, rhss; chunk_size = 1, require_chunking = true, output_type = Tuple)
+@testset "require_chunking throws only for a large in-place function it cannot split" begin
+    shared(res) = any(x -> x isa Expr && MTKB._is_shared_chunk_expr(x), res)
+    # a function below the threshold stays whole
+    @test count_helpers(build_rhs(sys, rhss; chunk_size = 10^6, require_chunking = true)[2]) == 0
+    # helpers that cannot be in-place array functions stay whole without error, above the
+    # threshold too: a scalar output, a tuple or `SVector` container, an out-of-place-only build
+    @test !shared(build_rhs(sys, first(rhss); chunk_size = 1, require_chunking = true))
+    @test !shared(build_rhs(sys, rhss; chunk_size = 1, require_chunking = true, output_type = Tuple))
+    @test !shared(build_rhs(sys, rhss; chunk_size = 1, require_chunking = true, output_type = SVector))
+    oop_only = MTKB.Symbolics.CodegenFunctionOptions(; iip_config = (true, false))
+    @test !shared(build_rhs(sys, rhss; chunk_size = 1, require_chunking = true,
+        codegen_function_options = oop_only))
+    # the same options do not chunk them when chunking is merely requested
+    @test !shared(build_rhs(sys, rhss; chunk_size = 1, output_type = SVector))
+    # an in-place array function above the threshold that cannot be partitioned is an error
+    # rather than a silent fallback
+    wrapped = MTKB.Symbolics.CodegenFunctionOptions(; wrap_code = (identity, ex -> ex))
+    @test_throws "require_chunking: an in-place function above the chunking threshold" build_rhs(
+        sys, rhss; chunk_size = 1, require_chunking = true, codegen_function_options = wrapped)
+    @test !shared(build_rhs(sys, rhss; chunk_size = 1, codegen_function_options = wrapped))
+    # the threshold counts the statements of extra assignments too, which can carry all of an
+    # in-place function's work (an output written with `SetArray`, `expr === nothing`)
+    Code = MTKB.SU.Code
+    ir = MTKB.get_irstructure(sys)
+    setter = [Code.Assignment(:tmp, Code.SetArray(false, :out, rhss))]
+    @test MTKB._chunk_ir_size(ir, nothing, setter) == MTKB._chunk_ir_size(ir, rhss) > 0
+    @test MTKB._chunk_ir_size(ir, nothing) == 0
+    @test_throws "require_chunking: an in-place function above the chunking threshold" build_rhs(
+        sys, nothing; chunk_size = 1, require_chunking = true, extra_assignments = setter)
     # an unsupported definition form, under `require_chunking` only
     fn = :(function (out, x)
         (a, b) = (sin(x), cos(x))
@@ -463,4 +493,35 @@ end
     @test du == reference
     # an explicit plain Array type still chunks both variants
     @test count_helpers(build_rhs(sys, rhss; chunk_size = 1, output_type = Array)[1]) > 1
+end
+
+@testset "an ODEProblem under require_chunking builds, chunks what it can and solves" begin
+    # A DAE whose right-hand side and initialization residual exceed the threshold. Its other
+    # functions (out-of-place getters, `SVector` maps of `FullSpecialize`, observed scalars)
+    # cannot be partitioned and stay whole without error.
+    m = 12
+    @variables xr(t)[1:m] yr(t)[1:m]
+    @parameters kr
+    eqs = [
+        [D(xr[i]) ~ kr * yr[i] - xr[i] + sin(xr[mod1(i + 1, m)]) for i in 1:m];
+        [0 ~ yr[i]^3 + yr[i] - sin(xr[i]) - cos(xr[mod1(i + 1, m)]) - yr[mod1(i + 2, m)] / 4 for i in 1:m]
+    ]
+    rsys = mtkcompile(System(eqs, t; name = :requiredae))
+    op = [collect(xr) .=> 0.1; kr => 0.5]
+    guesses = collect(yr) .=> 0.2
+    inner(f) = hasproperty(f, :f_iip) ? f : inner(f.f)
+    for spec in (SciMLBase.AutoSpecialize, SciMLBase.FullSpecialize)
+        prob0 = ODEProblem{true, spec}(rsys, op, (0.0, 1.0); guesses)
+        prob1 = ODEProblem{true, spec}(rsys, op, (0.0, 1.0); guesses, chunk_size = 5,
+            require_chunking = true)
+        @test inner(prob1.f.f).f_iip isa MTKB.SharedChunkFunction
+        @test !(inner(prob0.f.f).f_iip isa MTKB.SharedChunkFunction)
+        init1 = prob1.f.initialization_data.initializeprob
+        @test inner(init1.f.f).f_iip isa MTKB.SharedChunkFunction
+        sol0 = solve(prob0, Rodas5P())
+        sol1 = solve(prob1, Rodas5P())
+        @test SciMLBase.successful_retcode(sol1)
+        @test sol1.u[end] == sol0.u[end]
+        @test sol1[yr[1]] == sol0[yr[1]]
+    end
 end

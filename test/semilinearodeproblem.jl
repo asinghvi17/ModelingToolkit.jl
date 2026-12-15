@@ -174,9 +174,10 @@ using ModelingToolkit: t_nounits as t, D_nounits as D
         prob1 = SemilinearODEProblem(sys, nothing, tspan; kwargs..., chunk_size = 1)
         @test prob1.f.f1(prob1.u0, prob1.p, 0.0) == prob0.f.f1(prob0.u0, prob0.p, 0.0)
         @test prob1.f.f2(prob1.u0, prob1.p, 0.0) == prob0.f.f2(prob0.u0, prob0.p, 0.0)
-        # These functions have output forms the shared planner cannot partition, so under
-        # `require_chunking` they throw rather than staying whole.
-        @test_throws ArgumentError SemilinearODEProblem(
+        # The in-place split right-hand sides are written by extra assignments, a form the
+        # shared planner cannot partition, so under `require_chunking` they throw rather than
+        # staying whole.
+        @test_throws "require_chunking: an in-place function above the chunking threshold" SemilinearODEProblem(
             sys, nothing, tspan; kwargs..., chunk_size = 1, require_chunking = true
         )
     end

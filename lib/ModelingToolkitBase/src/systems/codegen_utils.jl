@@ -1106,15 +1106,41 @@ function _build_chunked(sys, expr, args, opts::BuildFunctionWrapperOptions, chun
 end
 
 # The number of `ir` statements reachable from the symbolic values in `expr` (an array, a
-# tuple, a scalar or nothing), as the chunking threshold counts them.
-function _chunk_ir_size(ir::IRStructure{VartypeT}, expr)
+# tuple, a scalar or nothing) and from the right-hand sides of `extra_assignments` (which can
+# carry all of a function's computation, with `expr === nothing`), as the chunking threshold
+# counts them.
+function _chunk_ir_size(ir::IRStructure{VartypeT}, expr, extra_assignments = ())
     leaves = SymbolicT[]
     _chunk_ir_leaves!(leaves, expr)
+    nexpr = length(leaves)
+    for a in extra_assignments
+        rhs = a.rhs
+        _chunk_ir_leaves!(leaves, rhs isa SU.Code.SetArray ? rhs.elems : rhs)
+    end
+    # The extra assignments' values are not in `ir` yet (`expr`'s are).
+    for i in (nexpr + 1):length(leaves)
+        SU.populate_ir!(ir, leaves[i])
+    end
     isempty(leaves) && return 0
     return length(SU.subset_ir(ir, leaves))
 end
+
+# Whether `build_function_wrapper` treats a function as a chunking target: it has an in-place
+# variant writing an array output into a dense `Array` container (when one is given), or it has
+# no output expression and writes through its extra assignments. See `build_function_wrapper`.
+function _is_chunk_target(expr, opts::BuildFunctionWrapperOptions)
+    # A function without an output expression does all its work in its extra assignments,
+    # e.g. writes into an output argument (the semiquadratic split right-hand sides): it is
+    # in-place by construction, whichever variants are built.
+    expr === nothing && return !isempty(opts.extra_assignments)
+    opts.codegen.iip_config[2] || return false
+    _is_plain_array_type(opts.output_type) && _is_plain_array_type(opts.codegen.similarto) ||
+        return false
+    return expr isa AbstractArray || symbolic_type(expr) == ArraySymbolic()
+end
 _chunk_ir_leaves!(out, x::SymbolicT) = push!(out, x)
 _chunk_ir_leaves!(out, x::Union{AbstractArray, Tuple}) = (foreach(y -> _chunk_ir_leaves!(out, y), x); out)
+_chunk_ir_leaves!(out, x::Pair) = _chunk_ir_leaves!(out, last(x))
 _chunk_ir_leaves!(out, x) = out
 
 include("shared_chunking.jl")
@@ -1225,25 +1251,30 @@ Base.@nospecializeinfer function build_function_wrapper(
     # `Array` outputs of any dimension (a Jacobian matrix, say) are supported: the planner
     # splits emitted statements, not the output.
     do_chunk = false
-    if chunk_size > 0 || require_chunking
+    # Only an in-place function writing an array output into a dense `Array` (or one written
+    # entirely by its extra assignments) is a chunking target; it is what `require_chunking`
+    # guarantees to partition, or else reports (the in-place right-hand side, Jacobian, time
+    # gradient, W, observed and initialization residuals, SCC blocks). Any
+    # other function (one built out-of-place only, one into a non-`Array` container such as an
+    # `SVector`, or one with a scalar or tuple output) is a helper that stays whole without
+    # error, as before explicit chunking was forwarded to it.
+    if (chunk_size > 0 || require_chunking) && _is_chunk_target(expr, opts)
         threshold = chunk_size < 0 ? DEFAULT_CHUNK_THRESHOLD : chunk_size
-        # Only a function above the threshold needs splitting; a smaller one of any shape
-        # stays whole, also under `require_chunking`.
-        if _chunk_ir_size(ir, expr) > threshold
+        # Only a function above the threshold needs splitting; a smaller one stays whole,
+        # also under `require_chunking`.
+        if _chunk_ir_size(ir, expr, extra_assignments) > threshold
             can_chunk = (expr isa Union{AbstractVector{SymbolicT}, Array{SymbolicT}}) &&
                 opts.codegen.iip_config == (true, true) && !wrap_delays &&
                 !create_bindings && isempty(compress_args) && isempty(extra_assignments) &&
                 pref === nothing && all(==(identity), opts.codegen.wrap_code) &&
                 (opts.codegen.outputidxs === nothing ||
                     (opts.codegen.outputidxs isa AbstractVector{<:Integer} && length(opts.codegen.outputidxs) == length(expr))) &&
-                mkarray === nothing && _is_plain_array_type(output_type) &&
-                _is_plain_array_type(opts.codegen.similarto)
+                mkarray === nothing
             require_chunking && !can_chunk && throw(ArgumentError(
-                "require_chunking: a function above the chunking threshold has an unsupported output shape ($(typeof(expr))), container, indexing or code-generation options"))
+                "require_chunking: an in-place function above the chunking threshold has an unsupported output form ($(typeof(expr))), indexing or code-generation options"))
+            # With an inferred output container, only the in-place variant is partitioned
+            # (see `_shared_chunk_codegen`); the out-of-place variant stays whole.
             do_chunk = can_chunk
-            if do_chunk && output_type === nothing && opts.codegen.similarto === nothing
-                require_chunking && throw(ArgumentError("require_chunking: specify a plain Array container to chunk both function variants"))
-            end
         end
     end
 
