@@ -1224,3 +1224,43 @@ end
         @test all(h -> Meta.isexpr(h.args[2].args[2], :macrocall) == suppress_bounds, helpers)
     end
 end
+
+using InteractiveUtils: code_llvm
+chunk_read_checked(s) = MTKB._read_chunk(s, 2)
+chunk_read_unchecked(s) = @inbounds MTKB._read_chunk(s, 2)
+chunk_write_checked(s) = MTKB._write_chunk!(s, 2, 1.0)
+chunk_write_unchecked(s) = @inbounds MTKB._write_chunk!(s, 2, 1.0)
+
+@testset "slot reads and writes take the caller's inbounds" begin
+    data = MTKB._make_chunk_scratch(Float64, 15, 4, 0, 0, 0, Tuple{})
+    s = MTKB.SharedChunkScratch{Nothing, typeof(data)}(data)
+    llvm(f) = sprint(io -> code_llvm(io, f, Tuple{typeof(s)}; debuginfo = :none))
+    @test occursin("throw_boundserror", llvm(chunk_read_checked))
+    @test occursin("throw_boundserror", llvm(chunk_write_checked))
+    # `--check-bounds=yes` (as under `Pkg.test`) ignores `@inbounds`.
+    if Base.JLOptions().check_bounds == 0
+        @test !occursin("throw_boundserror", llvm(chunk_read_unchecked))
+        @test !occursin("throw_boundserror", llvm(chunk_write_unchecked))
+    end
+    @test_throws BoundsError MTKB._read_chunk(s, 5)
+    @test_throws BoundsError MTKB._write_chunk!(s, 5, 1.0)
+end
+
+@testset "an invocation without duals leaves the dual flags" begin
+    data = MTKB._make_chunk_scratch(Float64, 15, 2, 0, 0, 0, Tuple{})
+    D = ForwardDiff.Dual{Nothing, Float64, 1}
+    dual = MTKB.SharedChunkScratch{D, typeof(data)}(data)
+    plain = MTKB.SharedChunkScratch{Nothing, typeof(data)}(data)
+    MTKB._write_chunk!(dual, 1, D(1.0, ForwardDiff.Partials((2.0,))))
+    @test data.dual[1]
+    # A plain invocation reads only base values; it does not clear the flag.
+    MTKB._write_chunk!(plain, 1, 3.0)
+    @test data.dual[1] && MTKB._read_chunk(plain, 1) === 3.0
+    # An invocation with duals writes each slot before it reads it, and sets the flag.
+    MTKB._write_chunk!(dual, 1, 4.0)
+    @test !data.dual[1] && MTKB._read_chunk(dual, 1) === 4.0
+    MTKB._write_chunk!(dual, 1, D(5.0, ForwardDiff.Partials((6.0,))))
+    @test MTKB._read_chunk(dual, 1) === D(5.0, ForwardDiff.Partials((6.0,)))
+    MTKB._write_chunk!(plain, 2, 1)
+    @test MTKB._read_chunk(plain, 2) === 1.0 && !data.dual[2]
+end

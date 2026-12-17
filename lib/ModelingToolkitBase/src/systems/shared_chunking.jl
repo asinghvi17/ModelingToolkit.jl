@@ -140,7 +140,10 @@ end
 # Without `:none`, every distinct slot adds a const-prop result that each later
 # lookup scans linearly: inference of a large chunked function (all helpers in one
 # session, as in a trimmed build) becomes quadratic in its number of slot reads.
-Base.@constprop :none @inline function _read_chunk(scratch::SharedChunkScratch{D}, slot) where {D}
+# They propagate the caller's `@inbounds`: a helper generated with `checkbounds = false`
+# reads and writes its slots, whose indices the planner chose within the scratch's sizes,
+# without bounds checks.
+Base.@constprop :none Base.@propagate_inbounds function _read_chunk(scratch::SharedChunkScratch{D}, slot) where {D}
     data = scratch.data
     value = data.real[slot]
     if D === Nothing || !data.dual[slot]
@@ -150,11 +153,14 @@ Base.@constprop :none @inline function _read_chunk(scratch::SharedChunkScratch{D
     return D(value, ForwardDiff.Partials(parts))
 end
 
-Base.@constprop :none @inline function _write_chunk!(scratch::SharedChunkScratch{D}, slot, value) where {D}
+# A slot's dual flag is read only by an invocation with duals (`D !== Nothing`), and every slot
+# it reads was written earlier in the same invocation. An invocation without duals therefore
+# leaves the flags as they are.
+Base.@constprop :none Base.@propagate_inbounds function _write_chunk!(scratch::SharedChunkScratch{D}, slot, value) where {D}
     data = scratch.data
     if value isa eltype(data.real)
         data.real[slot] = value
-        data.dual[slot] = false
+        D === Nothing || (data.dual[slot] = false)
     elseif D !== Nothing && value isa D
         data.real[slot] = ForwardDiff.value(value)
         for i in 1:ForwardDiff.npartials(D)
@@ -173,7 +179,7 @@ Base.@constprop :none @inline function _write_chunk!(scratch::SharedChunkScratch
         value isa Integer && converted != value &&
             throw(InexactError(:shared_chunk_scratch, B, value))
         data.real[slot] = converted
-        data.dual[slot] = false
+        D === Nothing || (data.dual[slot] = false)
     else
         throw(TypeError(:shared_chunk_scratch, "stored scalar type", Union{eltype(data.real), D}, value))
     end
@@ -193,7 +199,7 @@ end
     B = E <: Integer ? E : eltype(scratch.data.real)
     return Array{B, ndims(T)}
 end
-Base.@constprop :none @inline function _read_chunk_array(scratch::SharedChunkScratch{D}, slot, ::Type{T}) where {D, T <: Array}
+Base.@constprop :none Base.@propagate_inbounds function _read_chunk_array(scratch::SharedChunkScratch{D}, slot, ::Type{T}) where {D, T <: Array}
     value = scratch.data.arrays[slot]
     if D !== Nothing && !(eltype(T) <: Integer) && value isa Array{D, ndims(T)}
         return value::Array{D, ndims(T)}
@@ -204,7 +210,7 @@ end
 # `_chunk_isbits_storage_type` of a value's type, as a constant of the compiled code: the
 # recursive check is not folded by inference, and would otherwise run (and dispatch) per call.
 @generated _chunk_isbits_value(::V) where {V} = _chunk_isbits_storage_type(V)
-Base.@constprop :none @inline function _write_chunk_array!(scratch::SharedChunkScratch{D}, slot, value, ::Type{T}) where {D, T <: Array}
+Base.@constprop :none Base.@propagate_inbounds function _write_chunk_array!(scratch::SharedChunkScratch{D}, slot, value, ::Type{T}) where {D, T <: Array}
     A = _chunk_array_type(scratch, T)
     # An isbits array value without pointers (e.g. a static array an optimization rule computed
     # in place of the symbolic `Array`) owns no memory another statement could write, so a dense
