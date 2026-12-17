@@ -1034,6 +1034,18 @@ end
     @test all(a -> a isa Union{Type, Int, Tuple}, scratch_expr.args[2:end])
     @test MTKB._chunk_scratch_from_expr(scratch_expr).real isa Vector{Float32}
     @test_throws ArgumentError MTKB._chunk_scratch_from_expr(:(error("not a scratch")))
+    # The object slot types are one `Tuple` type, so the scratch's type is inferred from the
+    # call's types alone. A tuple of type values is a tuple of `DataType`s to inference, and
+    # each slot's `Ref` would be built dynamically, which trimming rejects.
+    @test scratch_expr.args[end] === Tuple{}
+    slot_types = Tuple{Int, Vector{Float64}, Union{Symbol, String}}
+    @test isconcretetype(Base.infer_return_type(MTKB._make_chunk_scratch,
+        Tuple{Type{Float64}, Int, Int, Int, Int, Int, Type{slot_types}}))
+    objects = MTKB._make_chunk_scratch(Float64, 15, 2, 0, 0, 0, slot_types).objects
+    @test objects isa Tuple{Base.RefValue{Union{Nothing, Int}}, Base.RefValue{Union{Nothing, Vector{Float64}}},
+        Base.RefValue{Union{Nothing, Symbol, String}}}
+    @test all(r -> r[] === nothing, objects)
+    @test MTKB._make_chunk_scratch(Float64, 15, 2, 0, 0, 0, Tuple{}).objects === ()
     # Evaluated into another module, as a generated function, each evaluation has its own scratch.
     f = MTKB.eval_or_rgf(chunked; eval_expression = true, eval_module = ChunkEvalTarget)
     g = MTKB.eval_or_rgf(chunked; eval_expression = false, eval_module = ChunkEvalTarget)

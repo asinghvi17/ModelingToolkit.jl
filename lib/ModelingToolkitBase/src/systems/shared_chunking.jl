@@ -57,14 +57,24 @@ function Base.deepcopy_internal(f::SharedChunkFunction, dict::IdDict)
 end
 
 # The scratch of an evaluator: buffers of the given sizes, and an empty typed reference
-# for each slot type in `object_types`. The emitted constructor expression calls this with
-# literal arguments, so `eval_or_rgf` builds the scratch by calling it directly.
+# for each slot type of the tuple type `O`. The emitted constructor expression calls this
+# with literal arguments, so `eval_or_rgf` builds the scratch by calling it directly.
+# The slot types are one `Tuple` type parameter, not a tuple of type values: in a tuple
+# value they are only `DataType`s to inference, so each `Ref{Union{Nothing, T}}` would be
+# built dynamically, which trimming rejects.
 function _make_chunk_scratch(::Type{B}, max_partials::Int, nreal::Int, nint::Int, nbool::Int,
-        narrays::Int, object_types::Tuple) where {B}
+        narrays::Int, ::Type{O}) where {B, O <: Tuple}
     return (; real = zeros(B, nreal), partials = zeros(B, max_partials, nreal),
         dual = zeros(Bool, nreal), int = zeros(Int, nint), bool = zeros(Bool, nbool),
-        arrays = Vector{Any}(undef, narrays),
-        objects = map(T -> Ref{Union{Nothing, T}}(nothing), object_types))
+        arrays = Vector{Any}(undef, narrays), objects = _chunk_object_slots(O))
+end
+
+@generated function _chunk_object_slots(::Type{O}) where {O <: Tuple}
+    slots = Expr(:tuple)
+    for T in fieldtypes(O)
+        push!(slots.args, :(Ref{Union{Nothing, $T}}(nothing)))
+    end
+    return slots
 end
 
 function _chunk_scratch_from_expr(ex)
@@ -896,7 +906,7 @@ function _shared_chunk_expr(fn, types, target, real_type, suppress_bounds::Bool=
     # without evaluating code, and every evaluation of the expression gets its own scratch.
     buffers = Expr(:call, GlobalRef(@__MODULE__, :_make_chunk_scratch), base_type, max_partials,
         plan.counts[:real], plan.counts[:int], plan.counts[:bool], plan.counts[:array],
-        Tuple(object_types))
+        Tuple{object_types...})
     return Expr(:call, GlobalRef(@__MODULE__, :SharedChunkFunction), evaluator, buffers)
 end
 
