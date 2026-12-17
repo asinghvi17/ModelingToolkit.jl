@@ -94,6 +94,7 @@ end
         @safetestset "Code Generation Test" include("code_generation.jl")
         @safetestset "Function Chunking Test" include("function_chunking.jl")
         @safetestset "Shared Temporary Chunking Test" include("shared_temporaries.jl")
+        @safetestset "Computed Array Reads Test" include("computed_array_reads.jl")
         @safetestset "Array Equation ODEProblem Test" include("array_equation_ode.jl")
         @safetestset "IndexCache Test" include("index_cache.jl")
         @safetestset "Variable Utils Test" include("variable_utils.jl")

@@ -1145,6 +1145,234 @@ _chunk_ir_leaves!(out, x) = out
 
 include("shared_chunking.jl")
 
+# An element of an array expression read at constant indices, `getindex(A, i...)`, is
+# generated as written: `A` is computed as a new array, and the element read from it. When the
+# element is an operation on the elements of `A`'s operands, it can be computed from those
+# instead, which allocates nothing: for an elementwise `A` (a broadcast, a sum or difference of
+# arrays, a scalar multiple, an array divided by a scalar, or a choice `ifelse(c, A, B)` of
+# arrays) the same operation on the operands' elements at those indices; for an array literal
+# the value at that position; for a matrix product the sum of products along a row and a
+# column; for a normalized vector the element divided by the vector's norm. A dot product of real vectors, one of which has such elements, is likewise the sum
+# of products of their elements. Such reads come from the
+# model's own expressions (e.g. `(k * v)[1]`), and from substituting an array observed or
+# bound parameter into its indexed uses: a binding `a = (p - q) / norm(p - q)` read as `a[1]`
+# becomes `getindex((p - q) / norm(p - q), 1)`. `compute_array_reads` rewrites every such
+# read in a function's expressions, here into `(p[1] - q[1]) / norm(p - q)`. Operands that
+# are none of these are read at the indices as before.
+
+# The size of `shape`, when all of its axes start at 1: `()` for a scalar, `nothing` for an
+# unknown shape or other axes.
+function _one_based_size(shape)
+    shape isa SU.Unknown && return nothing
+    SU.is_array_shape(shape) || return ()
+    all(r -> first(r) == 1, shape) || return nothing
+    return Tuple(length(r) for r in shape)
+end
+
+_in_bounds(idxs, sz) = length(idxs) == length(sz) && all(k -> 1 <= idxs[k] <= sz[k], eachindex(idxs))
+
+# The element of `x` at `idxs`: a scalar operand as it is, the computed element (see
+# `_computed_element`), or else the read `x[idxs...]`. `nothing` when `x` has an unknown or
+# offset shape, or `idxs` is not a full in-bounds index of it.
+function _array_element(x::SymbolicT, idxs::Vector{Int})
+    sz = _one_based_size(SU.shape(x))
+    sz === nothing && return nothing
+    isempty(sz) && return unwrap_const(x)
+    _in_bounds(idxs, sz) || return nothing
+    element = _computed_element(x, sz, idxs)
+    return element === nothing ? x[idxs...] : element
+end
+
+# The element at `idxs` of the array `x` of size `sz`, computed from the elements of its
+# operands, or `nothing` if `x` is not an array literal, a matrix product or elementwise.
+# An `ifelse` chooses between two arrays of the size of `x` by a scalar condition.
+# A broadcast or `+`/`-` operand must be a scalar or have the size of `x` (a broadcast that
+# extends a singleton dimension is not rewritten). `*` is elementwise with a single array
+# operand, and a matrix product with two: a matrix and a vector or matrix. `/` is elementwise
+# with an array numerator and a scalar denominator.
+function _computed_element(x::SymbolicT, sz::Tuple, idxs::Vector{Int})
+    iscall(x) || return nothing
+    f = operation(x)
+    f isa SymbolicT && return nothing
+    args = arguments(x)
+    f === SU.array_literal && return _literal_element(args, sz, idxs)
+    if f === LinearAlgebra.normalize
+        # `normalize(v)` (the 2-norm) of a vector: `v[i] / norm(v)`. `normalize` multiplies by
+        # `inv(norm(v))` instead (if the norm is at least `floatmin`), which can differ in the
+        # last bit.
+        length(args) == 1 && length(sz) == 1 || return nothing
+        v = _array_element(args[1], idxs)
+        v === nothing && return nothing
+        return v / LinearAlgebra.norm(args[1])
+    end
+    if f === ifelse
+        length(args) == 3 && _one_based_size(SU.shape(args[1])) == () || return nothing
+        _one_based_size(SU.shape(args[2])) == sz == _one_based_size(SU.shape(args[3])) ||
+            return nothing
+        a = _array_element(args[2], idxs)
+        b = _array_element(args[3], idxs)
+        (a === nothing || b === nothing) && return nothing
+        return ifelse(unwrap_const(args[1]), a, b)
+    end
+    if f === broadcast
+        g = unwrap_const(args[1])
+        g isa Function || return nothing
+        operands = args[2:end]
+    elseif f === (+) || f === (-) || f === (*) || f === (/)
+        g = f
+        operands = collect(args)
+    else
+        return nothing
+    end
+    sizes = Any[]
+    for operand in operands
+        osz = _one_based_size(SU.shape(operand))
+        osz === nothing && return nothing
+        push!(sizes, osz)
+    end
+    isarray = map(!isempty, sizes)
+    if f === (*) && count(isarray) == 2 && length(operands) == 2
+        return _product_element(operands, sizes, sz, idxs)
+    end
+    all(s -> isempty(s) || s == sz, sizes) || return nothing
+    if f === (*)
+        count(isarray) == 1 || return nothing
+    elseif f === (/)
+        length(operands) == 2 && isarray[1] && !isarray[2] || return nothing
+    elseif f === (+) || f === (-)
+        all(isarray) || return nothing
+    end
+    elements = Any[]
+    for operand in operands
+        element = _array_element(operand, idxs)
+        element === nothing && return nothing
+        push!(elements, element)
+    end
+    return g(elements...)
+end
+
+# `SymbolicUtils.array_literal(sz, values...)`: the value at `idxs`, in column-major order.
+function _literal_element(args, sz, idxs)
+    unwrap_const(args[1]) == sz && length(args) == 1 + prod(sz) || return nothing
+    return unwrap_const(args[1 + LinearIndices(sz)[idxs...]])
+end
+
+# `A * B` of a matrix `A` (n×m) and a vector (m) or matrix (m×k) `B`: the sum over `j` of
+# `A[i, j] * B[j]` (or `B[j, l]`).
+function _product_element(operands, sizes, sz, idxs)
+    (asz, bsz) = sizes
+    length(asz) == 2 && 1 <= length(bsz) <= 2 && asz[2] == bsz[1] && asz[2] > 0 || return nothing
+    sz == (asz[1], bsz[2:end]...) || return nothing
+    terms = Any[]
+    for j in 1:asz[2]
+        a = _array_element(operands[1], [idxs[1], j])
+        b = _array_element(operands[2], [j, idxs[2:end]...])
+        (a === nothing || b === nothing) && return nothing
+        push!(terms, a * b)
+    end
+    return +(terms...)
+end
+
+# The constant integer indices of a read `getindex(A, i...)` of an array `A`, or `nothing`.
+function _constant_read_indices(x::SymbolicT)
+    iscall(x) && operation(x) === getindex || return nothing
+    args = arguments(x)
+    length(args) >= 2 || return nothing
+    idxs = Int[]
+    for i in Iterators.drop(args, 1)
+        i = unwrap_const(i)
+        i isa Integer || return nothing
+        push!(idxs, Int(i))
+    end
+    return idxs
+end
+
+"""
+    compute_array_reads(ir, expr, stmts)
+
+Rewrite each constant-index read, reachable from the top-level expressions `stmts` of
+`expr` (all in `ir`), of an array whose element can be computed from its operands' elements
+(see `_computed_element`) into that computed element. Return the rewritten `expr` and its
+top-level expressions (`expr` and `stmts` as they are if there is no such read). A computed
+element keeps its scalar operands as they are, and one of them may itself contain such a
+read (e.g. `norm(p - q)` written out as `sqrt((p - q)[1]^2 + ...)`), so the rewrite repeats
+until no read is left. Each round removes the reads it finds and adds only reads of
+operands, which are smaller expressions, so it terminates.
+"""
+function compute_array_reads(ir::IRStructure, expr, stmts)
+    while true
+        rules = _array_read_rules(ir, stmts)
+        isempty(rules) && return expr, stmts
+        expr = SU.IRSubstituter{false}(ir, rules)(expr)
+        stmts = SU.IRStructureSearchBuffer(ir, Set{SymbolicT}())
+        SU.search_variables!(stmts, expr; is_atomic = Returns(true))
+        for subexpr in stmts
+            SU.populate_ir!(ir, subexpr)
+        end
+    end
+end
+
+# Each rewritable read reachable from `stmts`, mapped to its computed element.
+function _array_read_rules(ir::IRStructure, stmts)
+    rules = Dict{SymbolicT, SymbolicT}()
+    reachable = Int32[]
+    visited = falses(length(ir))
+    for top in stmts
+        i = ir[top]
+        visited[i] && continue
+        SU.get_reachability!(reachable, ir, i; visited)
+        visited[i] = true
+        push!(reachable, i)
+    end
+    for i in reachable
+        x = ir[i]
+        value = _computed_read(x)
+        value === nothing && continue
+        rules[x] = value isa SymbolicT ? value : SU.Const{VartypeT}(value)
+    end
+    return rules
+end
+
+# The computed value of `x` if it is a constant-index read of an array whose element can be
+# computed, or a dot product of real vectors of which one can be; otherwise `nothing`.
+function _computed_read(x::SymbolicT)
+    idxs = _constant_read_indices(x)
+    if idxs !== nothing
+        array = arguments(x)[1]
+        sz = _one_based_size(SU.shape(array))
+        (sz === nothing || isempty(sz)) && return nothing
+        _in_bounds(idxs, sz) || return nothing
+        return _computed_element(array, sz, idxs)
+    end
+    iscall(x) && operation(x) === LinearAlgebra.dot && length(arguments(x)) == 2 ||
+        return nothing
+    return _computed_dot(arguments(x)...)
+end
+
+# `dot(a, b)` of two real vectors of the same length, at least one of which has computed
+# elements (otherwise `dot` reads both as they are and allocates nothing): the sum of
+# `a[i] * b[i]`.
+function _computed_dot(a::SymbolicT, b::SymbolicT)
+    sz = _one_based_size(SU.shape(a))
+    sz isa Tuple{Int} && sz[1] > 0 && _one_based_size(SU.shape(b)) == sz || return nothing
+    _real_elements(a) && _real_elements(b) || return nothing
+    _computed_element(a, sz, [1]) === nothing && _computed_element(b, sz, [1]) === nothing &&
+        return nothing
+    terms = Any[]
+    for i in 1:sz[1]
+        ai = _array_element(a, [i])
+        bi = _array_element(b, [i])
+        (ai === nothing || bi === nothing) && return nothing
+        push!(terms, ai * bi)
+    end
+    return +(terms...)
+end
+
+function _real_elements(x::SymbolicT)
+    T = SU.symtype(x)
+    return T isa Type && T <: AbstractArray && eltype(T) <: Real
+end
+
 """
     build_function_wrapper(sys::AbstractSystem, expr, args, opts::BuildFunctionWrapperOptions)
 
@@ -1228,6 +1456,7 @@ Base.@nospecializeinfer function build_function_wrapper(
     for subexpr in stmts
         SU.populate_ir!(ir, subexpr)
     end
+    expr, stmts = compute_array_reads(ir, expr, stmts)
 
     # Automatic chunking: the stateless slice chunker, decided here from the reachable
     # statements, before any of the work below is done on the whole function. The chunked
