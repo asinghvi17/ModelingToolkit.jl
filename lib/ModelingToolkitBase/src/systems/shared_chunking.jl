@@ -541,6 +541,10 @@ function _chunk_constructor_call(call, scratch, types)
 end
 # Whether a constructor operand is an integer by its codegen symtype: an integer literal, or a
 # local or argument whose symtype is an `Integer`.
+# This assumes every operand is a symbol or a literal, as in the code `fast_toexpr` emits from the
+# IR, where `codegen!` binds each node to a local whose symtype the LHS hook records. A compound
+# operand (an `Expr`, such as `n + 1`) has no symtype here and is converted like a real one; an
+# integer-only constructor given one would get a dual under AD. The tests pin this.
 function _chunk_integer_operand(x, types)
     x isa Integer && return true
     x isa Symbol || return false

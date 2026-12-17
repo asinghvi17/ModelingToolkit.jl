@@ -875,6 +875,14 @@ end
     @test !occursin("_chunk_ad_real", string(call))
     call = MTKB._chunk_nary_call(:($ValVec3(y, 2, n)), :s, Dict(), Dict{Symbol, Any}(:n => Int, :y => Real))
     @test count("_chunk_ad_real", string(call)) == 1
+    # Only symbols and literals have a known type: a compound operand is converted even when it is
+    # an integer. Generated code binds each IR node to a local, so it has none; if that
+    # changes, an integer-only constructor would be given a dual here.
+    @test MTKB._chunk_integer_operand(:n, Dict{Symbol, Any}(:n => Int))
+    @test MTKB._chunk_integer_operand(true, Dict{Symbol, Any}())
+    @test !MTKB._chunk_integer_operand(:(n + 1), Dict{Symbol, Any}(:n => Int))
+    call = MTKB._chunk_nary_call(:($IndexPair(n + 1, 2)), :s, Dict(), Dict{Symbol, Any}(:n => Int))
+    @test count("_chunk_ad_real", string(call)) == 1
     # A real operand is converted by its symtype, also when it holds an `Int` at run time: each
     # `ifelse` below is an `Int` on one branch and a dual on the other. Left as `Union{Int, Dual}`,
     # four of them would exceed union splitting (a dynamic dispatch, which allocates and which
