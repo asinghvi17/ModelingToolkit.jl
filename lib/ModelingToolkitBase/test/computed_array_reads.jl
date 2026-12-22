@@ -130,14 +130,56 @@ struct ReadCallable end
     @test isequal(computed(read(literal * P, 2)), 4k * P[1] + 5k * P[2] + 6k * P[3])
     # Real declarations must not erase runtime conjugation in dot.
     @test computed(dot(k * P, Q)) === nothing
-    fn = Symbolics.build_function(
-        Symbolics.wrap(dot(k * P, Q)),
-        Symbolics.wrap(P),
-        Symbolics.wrap(Q),
-        Symbolics.wrap(k);
-        expression = Val(false),
+    sys = complete(System(Equation[]; name = :complex_read))
+    code = MTKB.build_function_wrapper(
+        sys,
+        dot(k * P, Q),
+        P,
+        Q,
+        k;
+        u_arg = -1,
+        p_start = 4,
+        p_end = 3,
+        wrap_mtkparameters = false,
     )
+    fn = MTKB.eval_or_rgf(code isa Tuple ? code[1] : code)
     pv = [1 + 2im, 2 - im, 3 + im]
     qv = [2 - im, -1 + im, 1 + 3im]
     @test fn(pv, qv, 2.0) ≈ dot(2pv, qv)
+end
+
+@testset "shared scalar operands are visited once" begin
+    @variables x P[1:3] Q[1:3] A[1:3, 1:3] v[1:3]
+    x, P, Q, A, v = Symbolics.unwrap.((x, P, Q, A, v))
+    y = x
+    for i = 1:28
+        y = y + sin(y)
+    end
+    seen = Base.IdSet{Any}()
+    @test MTKB._safe_read_broadcasts(y * P, seen)
+    @test length(seen) <= 100
+    B = P
+    for i = 1:28
+        B = broadcast(-, B, broadcast(/, B, 2))
+    end
+    cache = IdDict{Any,Dict{Tuple,Any}}()
+    @test MTKB._computed_element(B, (3,), [1], Ref(256), cache) !== nothing
+    @test length(cache) <= 60
+    calls = Ref(0)
+    effect = a -> (calls[] += 1; a)
+    scalar = read(broadcast(effect, P), 2)
+    @test computed(read(scalar * Q, 1)) === nothing
+    @test computed(read(scalar * (A * v), 1)) === nothing
+    @test calls[] == 0
+end
+
+read_allocations(f, du, u, p) = (f(du, u, p, 0.0); @allocated f(du, u, p, 0.0))
+
+@testset "computed reads allocate nothing without dot" begin
+    @parameters P[1:3] = [1.0, 2.0, 3.0] k = 2.0
+    @variables x(t) = 1.0
+    @mtkcompile sys = System([D(x) ~ (k*P)[1] * x], t)
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    du = similar(prob.u0)
+    @test read_allocations(prob.f.f, du, prob.u0, prob.p) == 0
 end

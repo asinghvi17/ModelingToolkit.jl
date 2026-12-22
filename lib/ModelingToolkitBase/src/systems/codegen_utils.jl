@@ -1174,12 +1174,17 @@ _in_bounds(idxs, sz) =
 # The element of `x` at `idxs`: a scalar operand as it is, the computed element (see
 # `_computed_element`), or else the read `x[idxs...]`. `nothing` when `x` has an unknown or
 # offset shape, or `idxs` is not a full in-bounds index of it.
-function _array_element(x::SymbolicT, idxs::Vector{Int}, budget = Ref(256))
+function _array_element(
+    x::SymbolicT,
+    idxs::Vector{Int},
+    budget = Ref(256),
+    cache = IdDict{Any,Dict{Tuple,Any}}(),
+)
     sz = _one_based_size(SU.shape(x))
     sz === nothing && return nothing
     isempty(sz) && return unwrap_const(x)
     _in_bounds(idxs, sz) || return nothing
-    element = _computed_element(x, sz, idxs, budget)
+    element = _computed_element(x, sz, idxs, budget, cache)
     element === nothing || return element
     # An unsupported broadcast can have effects or array-valued elements. Preserve
     # the whole outer read rather than duplicating it in a product or normalization.
@@ -1190,6 +1195,8 @@ function _array_element(x::SymbolicT, idxs::Vector{Int}, budget = Ref(256))
     return maketerm(typeof(x), getindex, args, nothing)
 end
 
+_safe_read_broadcast_function(g) = g === (+) || g === (-) || g === (*) || g === (/)
+
 # The element at `idxs` of the array `x` of size `sz`, computed from the elements of its
 # operands, or `nothing` if `x` is not an array literal, a matrix product or elementwise.
 # An `ifelse` chooses between two arrays of the size of `x` by a scalar condition.
@@ -1197,7 +1204,26 @@ end
 # extends a singleton dimension is not rewritten). `*` is elementwise with a single array
 # operand, and a matrix product with two: a matrix and a vector or matrix. `/` is elementwise
 # with an array numerator and a scalar denominator.
-function _computed_element(x::SymbolicT, sz::Tuple, idxs::Vector{Int}, budget = Ref(256))
+function _computed_element(
+    x::SymbolicT,
+    sz::Tuple,
+    idxs::Vector{Int},
+    budget = Ref(256),
+    cache = IdDict{Any,Dict{Tuple,Any}}(),
+)
+    # Array operands can also form a DAG. Reuse each element expansion, including failures,
+    # rather than walking shared operand subtrees once per path through that DAG.
+    entries = get!(cache, x) do
+        Dict{Tuple,Any}()
+    end
+    key = (sz, Tuple(idxs))
+    haskey(entries, key) && return entries[key]
+    value = _computed_element_uncached(x, sz, idxs, budget, cache)
+    entries[key] = value
+    return value
+end
+
+function _computed_element_uncached(x, sz, idxs, budget, cache)
     iscall(x) || return nothing
     f = operation(x)
     f isa SymbolicT && return nothing
@@ -1208,7 +1234,7 @@ function _computed_element(x::SymbolicT, sz::Tuple, idxs::Vector{Int}, budget = 
         # `inv(norm(v))` instead when the norm is at least
         # `inv(prevfloat(Inf))`, which can differ in the last bit.
         length(args) == 1 && length(sz) == 1 || return nothing
-        v = _array_element(args[1], idxs, budget)
+        v = _array_element(args[1], idxs, budget, cache)
         v === nothing && return nothing
         return v / LinearAlgebra.norm(args[1])
     end
@@ -1216,8 +1242,8 @@ function _computed_element(x::SymbolicT, sz::Tuple, idxs::Vector{Int}, budget = 
         length(args) == 3 && _one_based_size(SU.shape(args[1])) == () || return nothing
         _one_based_size(SU.shape(args[2])) == sz == _one_based_size(SU.shape(args[3])) ||
             return nothing
-        a = _array_element(args[2], idxs, budget)
-        b = _array_element(args[3], idxs, budget)
+        a = _array_element(args[2], idxs, budget, cache)
+        b = _array_element(args[3], idxs, budget, cache)
         (a === nothing || b === nothing) && return nothing
         return ifelse(unwrap_const(args[1]), a, b)
     end
@@ -1225,7 +1251,7 @@ function _computed_element(x::SymbolicT, sz::Tuple, idxs::Vector{Int}, budget = 
         g = unwrap_const(args[1])
         # Only known scalar arithmetic is safe to invoke symbolically. In particular,
         # user functions may branch, have effects, or return arrays.
-        (g === (+) || g === (-) || g === (*) || g === (/)) || return nothing
+        _safe_read_broadcast_function(g) || return nothing
         for operand in Iterators.drop(args, 1)
             value = unwrap_const(operand)
             (value isa Ref || value isa Tuple) && return nothing
@@ -1245,7 +1271,7 @@ function _computed_element(x::SymbolicT, sz::Tuple, idxs::Vector{Int}, budget = 
     end
     isarray = map(!isempty, sizes)
     if f === (*) && count(isarray) == 2 && length(operands) == 2
-        return _product_element(operands, sizes, sz, idxs, budget)
+        return _product_element(operands, sizes, sz, idxs, budget, cache)
     end
     all(s -> isempty(s) || s == sz, sizes) || return nothing
     if f === (*)
@@ -1258,7 +1284,7 @@ function _computed_element(x::SymbolicT, sz::Tuple, idxs::Vector{Int}, budget = 
     (g === (-) || g === (/)) && length(operands) > 2 && return nothing
     elements = Any[]
     for operand in operands
-        element = _array_element(operand, idxs, budget)
+        element = _array_element(operand, idxs, budget, cache)
         element === nothing && return nothing
         push!(elements, element)
     end
@@ -1273,7 +1299,7 @@ end
 
 # `A * B` of a matrix `A` (n×m) and a vector (m) or matrix (m×k) `B`: the sum over `j` of
 # `A[i, j] * B[j]` (or `B[j, l]`).
-function _product_element(operands, sizes, sz, idxs, budget)
+function _product_element(operands, sizes, sz, idxs, budget, cache)
     (asz, bsz) = sizes
     length(asz) == 2 && 1 <= length(bsz) <= 2 && asz[2] == bsz[1] && asz[2] > 0 ||
         return nothing
@@ -1285,8 +1311,13 @@ function _product_element(operands, sizes, sz, idxs, budget)
     budget[] -= asz[2]
     terms = Any[]
     for j = 1:asz[2]
-        a = _array_element(operands[1], [idxs[1], j], budget)
-        b = _array_element(operands[2], length(idxs) == 1 ? [j] : [j, idxs[2]], budget)
+        a = _array_element(operands[1], [idxs[1], j], budget, cache)
+        b = _array_element(
+            operands[2],
+            length(idxs) == 1 ? [j] : [j, idxs[2]],
+            budget,
+            cache,
+        )
         (a === nothing || b === nothing) && return nothing
         push!(terms, a * b)
     end
@@ -1315,7 +1346,7 @@ Rewrite each constant-index read, reachable from the top-level expressions `stmt
 (see `_computed_element`) into that computed element. Return the rewritten `expr` and its
 top-level expressions (`expr` and `stmts` as they are if there is no such read). A computed
 element keeps its scalar operands as they are, and one of them may itself contain such a
-read (e.g. `norm(p - q)` written out as `sqrt((p - q)[1]^2 + ...)`), so the rewrite repeats
+read (e.g. `((p - q)[1] * q)[2]`), so the rewrite repeats
 until no read is left. Each round removes the reads it finds and adds only reads of
 operands, which are smaller expressions, so it terminates.
 """
@@ -1355,18 +1386,21 @@ function _array_read_rules(ir::IRStructure, stmts, budget)
 end
 
 # Reject unsupported broadcasts throughout the operand tree before duplicating any work.
-function _safe_read_broadcasts(x)
+# Scalar arguments can hide unsafe array reads, so visit them too, once per identity.
+function _safe_read_broadcasts(x, visited = Base.IdSet{Any}())
+    x in visited && return true
+    push!(visited, x)
     iscall(x) || return true
     args = arguments(x)
     if operation(x) === broadcast
         g = unwrap_const(args[1])
-        (g === (+) || g === (-) || g === (*) || g === (/)) || return false
+        _safe_read_broadcast_function(g) || return false
         for operand in Iterators.drop(args, 1)
             value = unwrap_const(operand)
             (value isa Ref || value isa Tuple) && return false
         end
     end
-    return all(_safe_read_broadcasts, args)
+    return all(a -> _safe_read_broadcasts(a, visited), args)
 end
 
 # The computed value of a constant-index read, or `nothing` for the original runtime read.
