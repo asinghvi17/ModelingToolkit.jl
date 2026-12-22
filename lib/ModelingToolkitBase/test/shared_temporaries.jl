@@ -1241,6 +1241,22 @@ chunk_write_unchecked(s) = @inbounds MTKB._write_chunk!(s, 2, 1.0)
     if Base.JLOptions().check_bounds == 0
         @test !occursin("throw_boundserror", llvm(chunk_read_unchecked))
         @test !occursin("throw_boundserror", llvm(chunk_write_unchecked))
+    else
+        script = """
+        using ModelingToolkitBase, InteractiveUtils, Test
+        const M = ModelingToolkitBase
+        read_slot(s) = @inbounds M._read_chunk(s, 2)
+        write_slot(s) = @inbounds M._write_chunk!(s, 2, 1.0)
+        data = M._make_chunk_scratch(Float64, 15, 4, 0, 0, 0, Tuple{})
+        s = M.SharedChunkScratch{Nothing, typeof(data)}(data)
+        for f in (read_slot, write_slot)
+            ir = sprint(io -> code_llvm(io, f, Tuple{typeof(s)}; debuginfo = :none))
+            @test !occursin("throw_boundserror", ir)
+        end
+        """
+        @test success(
+            `$(Base.julia_cmd()) --startup-file=no --check-bounds=auto --project=$(dirname(Base.active_project())) -e $script`,
+        )
     end
     @test_throws BoundsError MTKB._read_chunk(s, 5)
     @test_throws BoundsError MTKB._write_chunk!(s, 5, 1.0)

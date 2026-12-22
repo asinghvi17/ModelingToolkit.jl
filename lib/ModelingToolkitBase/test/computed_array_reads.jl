@@ -29,7 +29,7 @@ computed(x) = MTKB._computed_read(Symbolics.unwrap(x))
     # A normalized vector: the element over the vector's norm.
     @test isequal(computed(read(normalize(k * P), 3)), k * P[3] / norm(k * P))
     # A dot product of real vectors, one of which has computed elements.
-    @test isequal(computed(dot(k * P, Q)), k * P[1] * Q[1] + k * P[2] * Q[2] + k * P[3] * Q[3])
+    @test computed(dot(k * P, Q)) === nothing
 
     # Not rewritten: reads of a plain array, a dot product of plain arrays (which allocates
     # nothing), a product of two arrays that is not a matrix product, a broadcast that extends a
@@ -50,8 +50,8 @@ end
     M = [x 0 0; 0 2x 0; 0 0 1]
     eqs = [
         y ~ x * a[2],
-        z ~ (k * P)[1] * x,
-        w ~ (M * P)[2],
+        z ~ (k*P)[1] * x,
+        w ~ (M*P)[2],
         v ~ ifelse(x > 0, k * P, Q)[2],
         d ~ dot(k * P, Q),
         D(x) ~ -x + a[1] + y + z + w + v + d,
@@ -60,17 +60,84 @@ end
     prob = ODEProblem(sys, [], (0.0, 1.0))
     u, p = prob.u0, prob.p
     xv = u[1]
-    expected = [xv * (2.0 - 0.1) / 2.0, 2.0 * 1.0 * xv, 2xv * 2.0, 2.0 * 2.0, 2.0 * (0.5 + 0.2 + 0.6)]
+    expected = [
+        xv * (2.0 - 0.1) / 2.0,
+        2.0 * 1.0 * xv,
+        2xv * 2.0,
+        2.0 * 2.0,
+        2.0 * (0.5 + 0.2 + 0.6),
+    ]
     obs = MTKB.build_explicit_observed_function(sys, [y, z, w, v, d])
     @test obs(u, p, 0.0) ≈ expected
     du = zeros(1)
     prob.f.f(du, u, p, 0.0)
     @test du[1] ≈ -xv + (1.0 - 0.5) / 2.0 + sum(expected)
-    # No array is computed: the in-place right-hand side allocates nothing.
-    f! = prob.f.f
-    f!(du, u, p, 0.0)
-    @test (@allocated f!(du, u, p, 0.0)) == 0
+    # The dot product remains a runtime array operation.
     code = string(MTKB.generate_rhs(sys; expression = Val{true})[2])
     @test !occursin("broadcast", code)
-    @test !occursin("dot", code)
+    @test occursin("dot", code)
+end
+
+gsel(a::Float64) = 2a
+branching_read(a) = a > 0 ? 2a : -a
+registered_read(a) = 2a
+@register_symbolic registered_read(a)
+struct ReadCallable end
+(::ReadCallable)(a::Float64) = 2a
+
+@testset "conservative array reads" begin
+    @variables P[1:3] Q[1:3] k A[1:60, 1:60] v[1:60]
+    P, Q, k, A, v = Symbolics.unwrap.((P, Q, k, A, v))
+    calls = Ref(0)
+    effect = a -> (calls[] += 1; a)
+    for f in (gsel, branching_read, registered_read, ReadCallable(), effect, a -> [a])
+        B = broadcast(f, P)
+        @test computed(read(B, 2)) === nothing
+        # Nested reads must also avoid calling f while constructing scalar code.
+        @test computed(read(k * B, 2)) === nothing
+        @test computed(read(B + Q, 2)) === nothing
+        @test computed(read(ifelse(k > 0, B, Q), 2)) === nothing
+        @test computed(read(normalize(k * B), 2)) === nothing
+    end
+    @test calls[] == 0
+    for f in (gsel, branching_read, ReadCallable())
+        B = broadcast(f, P)
+        for (ex, expected) in zip((k * B, B + Q, ifelse(k > 0, B, Q)), (8.0, 8.0, 4.0))
+            scalar = something(computed(read(ex, 2)), read(ex, 2))
+            fn = Symbolics.build_function(
+                Symbolics.wrap(scalar),
+                Symbolics.wrap(P),
+                Symbolics.wrap(Q),
+                Symbolics.wrap(k);
+                expression = Val(false),
+            )
+            @test fn([1.0, 2.0, 3.0], [3.0, 4.0, 5.0], 2.0) == expected
+        end
+    end
+    # The shared budget bounds total terms across separate reads.
+    budget = Ref(256)
+    results = [MTKB._computed_read(read(A * v, i), budget) for i = 1:60]
+    @test count(!isnothing, results) == 4
+    @test budget[] == 16
+    @test computed(read(broadcast(+, P, Ref(2.0)), 2)) === nothing
+    @test computed(read(broadcast(+, P, (1.0, 2.0, 3.0)), 2)) === nothing
+    @variables O[0:2] E[1:0] B[1:2, 1:3] C[1:3, 1:2]
+    O, E, B, C = Symbolics.unwrap.((O, E, B, C))
+    @test computed(read(k * O, 1)) === nothing
+    @test MTKB._array_element(k * E, [1]) === nothing
+    @test isequal(computed(read(B * C, 2, 1)), sum(B[2, j] * C[j, 1] for j = 1:3))
+    literal = Symbolics.unwrap(Symbolics.wrap.([k 2k 3k; 4k 5k 6k]))
+    @test isequal(computed(read(literal * P, 2)), 4k * P[1] + 5k * P[2] + 6k * P[3])
+    # Real declarations must not erase runtime conjugation in dot.
+    @test computed(dot(k * P, Q)) === nothing
+    fn = Symbolics.build_function(
+        Symbolics.wrap(dot(k * P, Q)),
+        Symbolics.wrap(P),
+        Symbolics.wrap(Q),
+        Symbolics.wrap(k);
+        expression = Val(false),
+    )
+    pv = [1 + 2im, 2 - im, 3 + im]
+    qv = [2 - im, -1 + im, 1 + 3im]
+    @test fn(pv, qv, 2.0) ≈ dot(2pv, qv)
 end
